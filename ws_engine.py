@@ -6,32 +6,92 @@ import ssl
 import time
 import hmac
 import hashlib
-import websockets
 from typing import List, Dict
+
+import websockets
+
 from event_bus import event_bus
-from common import get_db_connection, release_db_connection, finalize_trade_in_db
+from common import (
+    get_db_connection,
+    release_db_connection,
+    finalize_trade_in_db,
+    calculate_pnl,
+    normalize_symbol,
+)
 
 logger = logging.getLogger("ws_engine")
 
 
+def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, closed_size: float, exec_fee: float) -> None:
+    """Thread-safe DB finalization helper for full position closes reported on the private stream."""
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        norm_sym = normalize_symbol(symbol)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, direction, entry_price, position_size, account_balance 
+                FROM trade_setups 
+                WHERE UPPER(REPLACE(REPLACE(REPLACE(pair, '/', ''), ':', ''), '_', '')) = %s 
+                  AND trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
+                ORDER BY id DESC LIMIT 1;
+            """, (norm_sym,))
+            row = cur.fetchone()
+            if not row:
+                return
+
+            trade_id, direction, entry_price, position_size, account_balance = row
+            pos_qty = float(position_size or 0.0)
+            # Only auto-finalize when the close fill covers the full tracked position (prevent partial-fill wipeout)
+            if pos_qty > 0 and closed_size < (pos_qty * 0.95):
+                logger.info(
+                    f"[Private WS] Partial close ({closed_size}/{pos_qty}) on {symbol} for #{trade_id}; "
+                    f"deferring full closure to reconciler."
+                )
+                return
+
+            acct_bal = float(account_balance or 100.0)
+            exchange_pnl = closed_pnl if closed_pnl != 0.0 else None
+            pnl_usd, pnl_pct, outcome = calculate_pnl(
+                direction=direction,
+                entry_price=float(entry_price or 0.0),
+                current_price=exec_price,
+                quantity=pos_qty,
+                account_balance=acct_bal,
+                total_fees=abs(exec_fee),
+                exchange_closed_pnl=exchange_pnl,
+            )
+
+            finalize_trade_in_db(
+                trade_id=trade_id,
+                exit_price=exec_price,
+                pnl_usd=pnl_usd,
+                pnl_pct=pnl_pct,
+                outcome=outcome,
+                fee_usd=abs(exec_fee),
+            )
+            event_bus.guard.release_trade_lock_sync(symbol)
+            logger.info(f"[Private WS Execution] Trade #{trade_id} ({symbol}) finalized via execution stream.")
+    except Exception as db_err:
+        logger.error(f"Error handling private WS execution data for DB sync: {db_err}")
+    finally:
+        release_db_connection(conn)
+
+
 class UnifiedWebSocketEngine:
     """
-    Connects to Bybit's official V5 public linear stream and private stream 
-    to receive real-time execution reports, position updates, and order fills.
+    Connects to Bybit's official V5 public linear stream and private stream
+    with full TLS certificate verification and managed ping tasks.
     """
     def __init__(self, symbols: List[str], is_testnet: bool = False, api_key: str = None, api_secret: str = None):
-        self.symbols = [
-            s.split(":")[0].replace("/", "").replace("_", "").upper()
-            for s in symbols
-        ]
-
+        self.symbols = [normalize_symbol(s) for s in symbols if normalize_symbol(s)]
         self.last_prices: Dict[str, float] = {}
         self.is_testnet = is_testnet
         self.api_key = api_key
         self.api_secret = api_secret
 
         ws_base_domain = "stream-testnet.bybit.com" if is_testnet else "stream.bybit.com"
-
         self.ws_endpoints = [f"wss://{ws_base_domain}/v5/public/linear"]
         self.private_ws_endpoint = f"wss://{ws_base_domain}/v5/private"
         self.current_ep_idx = 0
@@ -45,11 +105,10 @@ class UnifiedWebSocketEngine:
     async def _ping_loop(self, ws):
         try:
             while True:
-                await asyncio.sleep(15)
-                if ws.open:
-                    await ws.send(json.dumps({"op": "ping"}))
+                await asyncio.sleep(18)
+                await ws.send(json.dumps({"op": "ping"}))
         except (asyncio.CancelledError, Exception):
-            pass
+            return
 
     async def _authenticate_private_ws(self, ws) -> bool:
         if not self.api_key or not self.api_secret:
@@ -61,7 +120,7 @@ class UnifiedWebSocketEngine:
         signature = hmac.new(
             self.api_secret.encode("utf-8"),
             signature_payload.encode("utf-8"),
-            hashlib.sha256
+            hashlib.sha256,
         ).hexdigest()
 
         auth_payload = {"op": "auth", "args": [self.api_key, expires, signature]}
@@ -102,70 +161,36 @@ class UnifiedWebSocketEngine:
             if order_status not in ["Filled", "Deactivated", "Cancelled"] and exec_type not in ["Trade"]:
                 return
 
-            symbol = execution_data.get("symbol")
+            symbol = execution_data.get("symbol", "")
             exec_price = float(execution_data.get("execPrice", 0) or 0)
             closed_pnl = float(execution_data.get("closedPnl", 0) or 0)
             closed_size = float(execution_data.get("closedSize", 0) or 0)
+            exec_fee = float(execution_data.get("execFee", 0) or 0)
 
-            if exec_type == "Trade" and closed_size <= 0:
-                await event_bus.publish("EXECUTION_EVENT", {
-                    "symbol": symbol,
-                    "order_status": order_status,
-                    "exec_type": exec_type
-                })
-                return
-
-            if order_status == "Filled" or exec_type == "Trade":
-                conn = get_db_connection()
-                if not conn:
-                    return
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute("""
-                            SELECT id, direction, entry_price, position_size, account_balance 
-                            FROM trade_setups 
-                            WHERE UPPER(REPLACE(REPLACE(pair, '/', ''), '_', '')) = %s 
-                              AND trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING')
-                            ORDER BY id DESC LIMIT 1;
-                        """, (symbol.replace("/", "").upper(),))
-                        row = cur.fetchone()
-                        if row:
-                            trade_id, direction, entry_price, position_size, account_balance = row
-                            account_balance = float(account_balance or 100.0)
-
-                            pnl_usd = closed_pnl
-                            pnl_pct = (pnl_usd / account_balance) * 100.0 if account_balance > 0 else 0.0
-                            outcome = "WIN" if pnl_usd > 0 else ("LOSS" if pnl_usd < 0 else "BREAKEVEN")
-
-                            finalize_trade_in_db(
-                                trade_id=trade_id, exit_price=exec_price,
-                                pnl_usd=pnl_usd, pnl_pct=pnl_pct, outcome=outcome
-                            )
-                            logger.info(f"[Private WS Execution] Trade #{trade_id} ({symbol}) finalized via execution stream.")
-                except Exception as db_err:
-                    logger.error(f"Error handling private WS execution data for DB sync: {db_err}")
-                finally:
-                    release_db_connection(conn)
+            if exec_type == "Trade" and closed_size > 0 and exec_price > 0:
+                await asyncio.to_thread(
+                    _sync_finalize_ws_close, symbol, exec_price, closed_pnl, closed_size, exec_fee
+                )
 
             await event_bus.publish("EXECUTION_EVENT", {
                 "symbol": symbol,
                 "order_status": order_status,
-                "exec_type": exec_type
+                "exec_type": exec_type,
             })
-
         except Exception as e:
             logger.error(f"Error processing execution websocket message: {e}")
 
     async def start_private_listener(self):
+        # Standard verified TLS context (prevents MITM interception of API credentials)
         ssl_context = ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
-
         retry_delay = 5
 
         while True:
+            ping_task = None
             try:
-                async with websockets.connect(self.private_ws_endpoint, ssl=ssl_context, open_timeout=20, close_timeout=5) as ws:
+                async with websockets.connect(
+                    self.private_ws_endpoint, ssl=ssl_context, open_timeout=20, close_timeout=5
+                ) as ws:
                     logger.info(f"Connected to Bybit Private Feed: {self.private_ws_endpoint}")
                     retry_delay = 5
 
@@ -173,9 +198,8 @@ class UnifiedWebSocketEngine:
                         await asyncio.sleep(10)
                         continue
 
-                    asyncio.create_task(self._ping_loop(ws))
-                    subscribe_payload = {"op": "subscribe", "args": ["execution"]}
-                    await ws.send(json.dumps(subscribe_payload))
+                    ping_task = asyncio.create_task(self._ping_loop(ws))
+                    await ws.send(json.dumps({"op": "subscribe", "args": ["execution"]}))
 
                     async for msg in ws:
                         data = json.loads(msg)
@@ -186,54 +210,60 @@ class UnifiedWebSocketEngine:
                 logger.warning(f"Private WS dropped: {e}. Reconnecting in {retry_delay}s...")
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, 60)
+            finally:
+                if ping_task is not None:
+                    ping_task.cancel()
 
     async def start(self):
         ssl_context = ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
 
         is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
+        private_task = None
         if self.api_key and self.api_secret and not is_paper_mode:
-            asyncio.create_task(self.start_private_listener())
+            private_task = asyncio.create_task(self.start_private_listener())
 
         retry_delay = 3
+        try:
+            while True:
+                endpoint = self._get_active_endpoint()
+                logger.info(f"Connecting to Bybit WebSocket Feed: {endpoint}...")
+                ping_task = None
+                try:
+                    async with websockets.connect(
+                        endpoint, ssl=ssl_context, open_timeout=20, close_timeout=5
+                    ) as ws:
+                        logger.info(f"Connected to Bybit Public Feed: {endpoint}")
+                        retry_delay = 3
 
-        while True:
-            endpoint = self._get_active_endpoint()
-            logger.info(f"Connecting to Bybit WebSocket Feed: {endpoint}...")
+                        ping_task = asyncio.create_task(self._ping_loop(ws))
+                        sub_args = [f"tickers.{symbol}" for symbol in self.symbols]
+                        if sub_args:
+                            await ws.send(json.dumps({"op": "subscribe", "args": sub_args}))
 
-            try:
-                async with websockets.connect(endpoint, ssl=ssl_context, open_timeout=20, close_timeout=5) as ws:
-                    logger.info(f"Connected to Bybit Public Feed: {endpoint}")
-                    retry_delay = 3
+                        async for msg in ws:
+                            data = json.loads(msg)
+                            if data.get("ret_msg") == "pong" or data.get("op") == "pong":
+                                continue
 
-                    asyncio.create_task(self._ping_loop(ws))
-
-                    sub_args = [f"tickers.{symbol}" for symbol in self.symbols]
-                    subscribe_payload = {"op": "subscribe", "args": sub_args}
-                    await ws.send(json.dumps(subscribe_payload))
-
-                    async for msg in ws:
-                        data = json.loads(msg)
-
-                        if data.get("ret_msg") == "pong" or data.get("op") == "pong":
-                            continue
-
-                        if "topic" in data and data["topic"].startswith("tickers."):
-                            topic_parts = data["topic"].split(".")
-                            symbol = topic_parts[1]
-                            ticker_data = data.get("data", {})
-                            last_price = float(ticker_data.get("lastPrice", 0.0) or 0.0)
-
-                            if last_price > 0:
-                                self.last_prices[symbol] = last_price
-                                
-                                await event_bus.publish("TICKER_UPDATE", {
-                                    "symbol": symbol,
-                                    "price": last_price
-                                })
-            except Exception as e:
-                logger.warning(f"WebSocket error ({endpoint}): {e}. Switching endpoints in {retry_delay}s...")
-                self._switch_endpoint()
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, 60)
+                            topic = data.get("topic", "")
+                            if topic.startswith("tickers."):
+                                symbol = topic.split(".")[1]
+                                ticker_data = data.get("data", {})
+                                last_price = float(ticker_data.get("lastPrice", 0.0) or 0.0)
+                                if last_price > 0:
+                                    self.last_prices[symbol] = last_price
+                                    await event_bus.publish("TICKER_UPDATE", {
+                                        "symbol": symbol,
+                                        "price": last_price,
+                                    })
+                except Exception as e:
+                    logger.warning(f"WebSocket error ({endpoint}): {e}. Reconnecting in {retry_delay}s...")
+                    self._switch_endpoint()
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 60)
+                finally:
+                    if ping_task is not None:
+                        ping_task.cancel()
+        finally:
+            if private_task is not None:
+                private_task.cancel()

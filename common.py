@@ -1,21 +1,24 @@
 import os
 import sys
+import json
 import logging
 import psycopg2
 from psycopg2 import pool
 import requests
 from dotenv import load_dotenv
 
-try:
-    from config import STRATEGY_CONFIG
-except ImportError:
-    STRATEGY_CONFIG = {}
-
-DEFAULT_COOLDOWN_HOURS = STRATEGY_CONFIG.get("alert_cooldown_hours", 4)
-
 base_dir = os.path.dirname(os.path.abspath(__file__))
 env_path = os.path.join(base_dir, ".env")
 load_dotenv(dotenv_path=env_path)
+
+_cfg_path = os.path.join(base_dir, "config.json")
+try:
+    with open(_cfg_path, "r", encoding="utf-8") as _f:
+        STRATEGY_CONFIG = json.load(_f)
+except Exception:
+    STRATEGY_CONFIG = {}
+
+DEFAULT_COOLDOWN_HOURS = int(STRATEGY_CONFIG.get("alert_cooldown_hours", 4))
 
 logger = logging.getLogger("trading_agent")
 if not logger.handlers:
@@ -29,7 +32,7 @@ DB_URL = os.getenv("DATABASE_URL") or os.getenv("DB_URL")
 if DB_URL:
     DB_URL = DB_URL.strip('"').strip("'")
 
-DB_HOST = os.getenv("DB_HOST", "db.vbczbralfqdwmtxqtzxk.supabase.co")
+DB_HOST = os.getenv("DB_HOST", "")
 DB_PORT = os.getenv("DB_PORT", "5432")
 DB_NAME = os.getenv("DB_NAME", "postgres")
 DB_USER = os.getenv("DB_USER", "postgres")
@@ -50,7 +53,7 @@ def init_db_pool():
     try:
         if DB_URL:
             _db_pool = pool.ThreadedConnectionPool(1, 10, DB_URL)
-        elif DB_PASS:
+        elif DB_HOST and DB_PASS:
             _db_pool = pool.ThreadedConnectionPool(
                 minconn=1, maxconn=10,
                 host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
@@ -59,7 +62,9 @@ def init_db_pool():
                 keepalives_interval=10, keepalives_count=5
             )
         else:
-            raise ValueError("Neither DATABASE_URL/DB_URL nor DB_PASS environment variables are defined!")
+            raise ValueError(
+                "Database configuration missing: set DATABASE_URL/DB_URL or both DB_HOST and DB_PASS in .env"
+            )
         logger.info("Database connection pool initialized successfully.")
     except Exception as e:
         logger.error(f"Failed to initialize DB connection pool: {e}")
@@ -105,9 +110,13 @@ class PooledConnectionWrapper:
 
 
 def get_db_connection():
-    p = get_db_pool()
-    conn = p.getconn()
-    return PooledConnectionWrapper(conn, p)
+    try:
+        p = get_db_pool()
+        conn = p.getconn()
+        return PooledConnectionWrapper(conn, p)
+    except Exception as e:
+        logger.error(f"Unable to acquire database connection: {e}")
+        return None
 
 
 def release_db_connection(conn):
@@ -122,7 +131,14 @@ def release_db_connection(conn):
                 pass
 
 
-def finalize_trade_in_db(trade_id: int, exit_price: float, pnl_usd: float, pnl_pct: float, outcome: str, fee_usd: float = 0.0):
+def finalize_trade_in_db(
+    trade_id: int,
+    exit_price: float,
+    pnl_usd: float,
+    pnl_pct: float,
+    outcome: str,
+    fee_usd: float = 0.0
+):
     """Centralized database update wrapper to record trade state upon closure."""
     conn = get_db_connection()
     if not conn:
@@ -149,9 +165,12 @@ def finalize_trade_in_db(trade_id: int, exit_price: float, pnl_usd: float, pnl_p
                 WHERE id = %s;
             """, (round(exit_price, 8), round(pnl_usd, 4), round(pnl_pct, 4), round(fee_usd, 4), outcome, trade_id))
             conn.commit()
-            logger.info(f"Database Record #{trade_id} successfully finalized with state CLOSED (PnL: ${pnl_usd:.2f}, Fees: ${fee_usd:.2f}).")
+            logger.info(
+                f"Database Record #{trade_id} finalized as CLOSED "
+                f"(PnL: ${pnl_usd:.2f}, Fees: ${fee_usd:.2f}, Outcome: {outcome})."
+            )
 
-        if pair and outcome in ['WIN', 'LOSS', 'BREAKEVEN']:
+        if pair and outcome in ["WIN", "LOSS", "BREAKEVEN"]:
             set_asset_cooldown(pair, hours=DEFAULT_COOLDOWN_HOURS)
         else:
             logger.info(f"[{pair}] Cooldown skipped for outcome '{outcome}' on Trade #{trade_id}.")
@@ -165,7 +184,10 @@ def normalize_symbol(symbol: str) -> str:
     if not symbol:
         return ""
     base = symbol.split(":")[0].strip()
-    return base.replace("/", "").replace("_", "").replace("-", "").strip().upper()
+    cleaned = base.replace("/", "").replace("_", "").replace("-", "").strip().upper()
+    if cleaned.endswith("USDTUSDT"):
+        cleaned = cleaned[:-4]
+    return cleaned
 
 
 def check_asset_cooldown(symbol: str) -> bool:
@@ -197,14 +219,14 @@ def set_asset_cooldown(symbol: str, hours: int = DEFAULT_COOLDOWN_HOURS):
         clean_symbol = normalize_symbol(symbol)
         with conn.cursor() as cursor:
             cursor.execute("""
-                INSERT INTO strategy_parameters (symbol, tema_period, rsi_period, cooldown_until, updated_at)
-                VALUES (%s, 200, 14, CURRENT_TIMESTAMP + (%s || ' hours')::INTERVAL, CURRENT_TIMESTAMP)
+                INSERT INTO strategy_parameters (symbol, cooldown_until, updated_at)
+                VALUES (%s, CURRENT_TIMESTAMP + (%s || ' hours')::INTERVAL, CURRENT_TIMESTAMP)
                 ON CONFLICT (symbol) DO UPDATE SET
                     cooldown_until = CURRENT_TIMESTAMP + (%s || ' hours')::INTERVAL,
                     updated_at = CURRENT_TIMESTAMP;
             """, (clean_symbol, hours, hours))
             conn.commit()
-            logger.info(f"[{symbol}] Cooldown successfully set/updated for {hours} hour(s).")
+            logger.info(f"[{symbol}] Cooldown set/updated for {hours} hour(s).")
     except Exception as e:
         logger.error(f"[{symbol}] Error setting asset cooldown: {e}")
     finally:
@@ -213,8 +235,8 @@ def set_asset_cooldown(symbol: str, hours: int = DEFAULT_COOLDOWN_HOURS):
 
 def clear_asset_cooldown(symbol: str):
     clean_symbol = normalize_symbol(symbol)
-    if hasattr(sys.modules[__name__], 'COOLDOWN_CACHE'):
-        getattr(sys.modules[__name__], 'COOLDOWN_CACHE').pop(clean_symbol, None)
+    if hasattr(sys.modules[__name__], "COOLDOWN_CACHE"):
+        getattr(sys.modules[__name__], "COOLDOWN_CACHE").pop(clean_symbol, None)
 
     conn = get_db_connection()
     if conn:
@@ -226,7 +248,7 @@ def clear_asset_cooldown(symbol: str):
                     WHERE UPPER(REPLACE(REPLACE(REPLACE(symbol, '/', ''), ':', ''), '_', '')) = %s;
                 """, (clean_symbol,))
                 conn.commit()
-                logger.info(f"Successfully cleared cooldown for {clean_symbol} in DB.")
+                logger.info(f"Cleared cooldown for {clean_symbol} in DB.")
         except Exception as e:
             logger.error(f"Failed to clear cooldown in DB for {clean_symbol}: {e}")
         finally:
@@ -234,8 +256,8 @@ def clear_asset_cooldown(symbol: str):
 
 
 def clear_all_asset_cooldowns():
-    if hasattr(sys.modules[__name__], 'COOLDOWN_CACHE'):
-        getattr(sys.modules[__name__], 'COOLDOWN_CACHE').clear()
+    if hasattr(sys.modules[__name__], "COOLDOWN_CACHE"):
+        getattr(sys.modules[__name__], "COOLDOWN_CACHE").clear()
 
     conn = get_db_connection()
     if conn:
@@ -246,7 +268,7 @@ def clear_all_asset_cooldowns():
                     SET cooldown_until = NULL, updated_at = CURRENT_TIMESTAMP;
                 """)
                 conn.commit()
-                logger.info("Successfully cleared ALL asset cooldowns in DB.")
+                logger.info("Cleared ALL asset cooldowns in DB.")
         except Exception as e:
             logger.error(f"Failed to clear all cooldowns in DB: {e}")
         finally:
@@ -254,7 +276,7 @@ def clear_all_asset_cooldowns():
 
 
 def verify_base_schema():
-    """Ensures trade_setups and strategy_parameters tables exist with synchronized schemas."""
+    """Ensures trade_setups and strategy_parameters exist with partial unique index for active pairs."""
     conn = get_db_connection()
     if not conn:
         logger.error("Database connection unavailable for schema check.")
@@ -266,7 +288,7 @@ def verify_base_schema():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS trade_setups (
                 id SERIAL PRIMARY KEY,
-                pair VARCHAR(20) NOT NULL,
+                pair VARCHAR(32) NOT NULL,
                 direction VARCHAR(10) NOT NULL,
                 entry_price NUMERIC(18, 8) NOT NULL,
                 stop_loss NUMERIC(18, 8),
@@ -313,75 +335,82 @@ def verify_base_schema():
         for col in trade_columns:
             cursor.execute(f"ALTER TABLE trade_setups ADD COLUMN IF NOT EXISTS {col};")
 
-        # Backfill initial_stop_loss for any existing open trades where it is NULL
         cursor.execute("""
             UPDATE trade_setups 
             SET initial_stop_loss = stop_loss 
             WHERE initial_stop_loss IS NULL AND stop_loss IS NOT NULL;
         """)
 
+        # Deduplicate any legacy active rows for the same pair before creating the partial unique index
+        cursor.execute("""
+            UPDATE trade_setups t
+            SET trade_state = 'CLOSED',
+                status = 'CLOSED',
+                outcome = COALESCE(outcome, 'DEDUP_CLOSED'),
+                closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
+              AND id NOT IN (
+                  SELECT MAX(id)
+                  FROM trade_setups
+                  WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
+                  GROUP BY pair
+              );
+        """)
+
+        # Partial unique index required by INSERT ... ON CONFLICT (pair) WHERE trade_state IN (...)
+        cursor.execute("DROP INDEX IF EXISTS uq_trade_setups_active_pair;")
+        cursor.execute("""
+            CREATE UNIQUE INDEX uq_trade_setups_active_pair
+            ON trade_setups (pair)
+            WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL');
+        """)
+
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS strategy_parameters (
                 id SERIAL PRIMARY KEY,
-                symbol VARCHAR(20) UNIQUE NOT NULL,
-                tema_period INT NOT NULL DEFAULT 200,
-                rsi_period INT NOT NULL DEFAULT 14,
-                rsi_thresh FLOAT DEFAULT 42.0,
+                symbol VARCHAR(32) UNIQUE NOT NULL,
                 adx_period INT DEFAULT 14,
-                adx_threshold FLOAT DEFAULT 18.0,
+                adx_threshold FLOAT DEFAULT 16.0,
                 use_adx_filter BOOLEAN DEFAULT TRUE,
-                max_sl_pct FLOAT DEFAULT 0.02,
-                zone_tolerance NUMERIC NOT NULL DEFAULT 0.0075,
-                min_sentiment NUMERIC NOT NULL DEFAULT 0.0,
                 risk_pct NUMERIC NOT NULL DEFAULT 1.0,
-                min_rr NUMERIC NOT NULL DEFAULT 3.5,
-                vp_detection_pct NUMERIC NOT NULL DEFAULT 0.07,
-                use_rsi_filter BOOLEAN DEFAULT TRUE,
-                use_candlestick_confirm BOOLEAN DEFAULT TRUE,
                 atr_period INT DEFAULT 14,
                 atr_mult FLOAT DEFAULT 2.5,
-                use_atr_sl BOOLEAN DEFAULT TRUE,
-                disable_htf BOOLEAN DEFAULT FALSE,
-                fitness_score NUMERIC DEFAULT 0.0,
                 cooldown_until TIMESTAMP WITH TIME ZONE,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
         """)
 
-        param_columns = [
-            "adx_period INT DEFAULT 14",
-            "adx_threshold FLOAT DEFAULT 18.0",
-            "use_adx_filter BOOLEAN DEFAULT TRUE",
-            "max_sl_pct FLOAT DEFAULT 0.02",
-            "zone_tolerance NUMERIC DEFAULT 0.0075",
-            "min_sentiment NUMERIC DEFAULT 0.0",
-            "min_rr NUMERIC DEFAULT 3.5",
-            "vp_detection_pct NUMERIC DEFAULT 0.07",
-            "use_rsi_filter BOOLEAN DEFAULT TRUE",
-            "use_candlestick_confirm BOOLEAN DEFAULT TRUE",
-            "atr_period INT DEFAULT 14",
-            "atr_mult FLOAT DEFAULT 2.5",
-            "use_atr_sl BOOLEAN DEFAULT TRUE",
-            "disable_htf BOOLEAN DEFAULT FALSE",
-            "fitness_score NUMERIC DEFAULT 0.0",
-            "cooldown_until TIMESTAMP WITH TIME ZONE"
-        ]
-        for col in param_columns:
-            cursor.execute(f"ALTER TABLE strategy_parameters ADD COLUMN IF NOT EXISTS {col};")
+        cursor.execute("ALTER TABLE strategy_parameters ADD COLUMN IF NOT EXISTS cooldown_until TIMESTAMP WITH TIME ZONE;")
+        cursor.execute("ALTER TABLE strategy_parameters ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;")
 
         conn.commit()
         cursor.close()
-        logger.info("Database base schema verified successfully.")
+        logger.info("Database base schema and partial unique index verified successfully.")
     except Exception as e:
+        conn.rollback()
         logger.error(f"Schema auto-update error: {e}")
     finally:
         release_db_connection(conn)
 
 
-def calculate_pnl(direction: str, entry_price: float, current_price: float, quantity: float, account_balance: float = 100.0, total_fees: float = 0.0, exchange_closed_pnl: float = None) -> tuple:
+def calculate_pnl(
+    direction: str,
+    entry_price: float,
+    current_price: float,
+    quantity: float,
+    account_balance: float = 100.0,
+    total_fees: float = 0.0,
+    exchange_closed_pnl: float = None
+) -> tuple:
+    """
+    Calculates net PnL in USD, return % on account equity, and trade outcome.
+    Note: Bybit V5 closedPnl is ALREADY net of open fees, close fees, and funding;
+    do NOT subtract fees again when exchange_closed_pnl is provided.
+    """
     dir_clean = str(direction).strip().upper()
     if exchange_closed_pnl is not None:
-        gross_pnl = float(exchange_closed_pnl)
+        pnl_usd = float(exchange_closed_pnl)
     else:
         if dir_clean in ["BUY", "LONG"]:
             gross_pnl = (current_price - entry_price) * quantity
@@ -390,9 +419,13 @@ def calculate_pnl(direction: str, entry_price: float, current_price: float, quan
         else:
             gross_pnl = 0.0
 
-    exit_fee = current_price * quantity * 0.00055
-    net_fees = abs(total_fees) + exit_fee
-    pnl_usd = gross_pnl - net_fees
+        if total_fees is not None and abs(total_fees) > 0:
+            net_fees = abs(float(total_fees))
+        else:
+            # Estimate round-trip Bybit taker fees (0.055% open + 0.055% close)
+            net_fees = (entry_price + current_price) * quantity * 0.00055
+        pnl_usd = gross_pnl - net_fees
+
     pnl_pct = (pnl_usd / account_balance) * 100.0 if account_balance > 0 else 0.0
     outcome = "WIN" if pnl_usd > 0 else ("LOSS" if pnl_usd < 0 else "BREAKEVEN")
     return round(pnl_usd, 4), round(pnl_pct, 4), outcome
@@ -429,10 +462,16 @@ def close_trade_manually(trade_id: int, exit_price: float, reason: str = "MANUAL
         direction, entry_price, position_size, account_balance, pair = row
         cursor.close()
 
+        est_fee = (float(entry_price) + float(exit_price)) * float(position_size) * 0.00055
         pnl_usd, pnl_pct, outcome = calculate_pnl(
-            direction, float(entry_price), float(exit_price), float(position_size), float(account_balance or 100.0)
+            direction,
+            float(entry_price),
+            float(exit_price),
+            float(position_size),
+            float(account_balance or 100.0),
+            total_fees=est_fee,
         )
-        finalize_trade_in_db(trade_id, exit_price, pnl_usd, pnl_pct, outcome)
+        finalize_trade_in_db(trade_id, exit_price, pnl_usd, pnl_pct, outcome, fee_usd=est_fee)
         emoji = "🔴" if pnl_usd < 0 else "🟢"
         send_telegram_notification(
             f"{emoji} MANUAL TRADE CLOSED ({reason})\n\n"
@@ -466,9 +505,11 @@ def check_daily_circuit_breaker(max_loss_pct: float = 3.0, account_balance: floa
         row = cursor.fetchone()
         cursor.close()
         daily_pnl = float(row[0]) if row and row[0] is not None else 0.0
-        max_loss_usd = -1 * abs(account_balance * (max_loss_pct / 100.0))
+        max_loss_usd = -1.0 * abs(account_balance * (max_loss_pct / 100.0))
         if daily_pnl <= max_loss_usd:
-            logger.warning(f"⚠️ Daily Circuit Breaker Active! Verified Daily PnL (${daily_pnl:.2f}) <= Max Loss (${max_loss_usd:.2f})")
+            logger.warning(
+                f"Daily Circuit Breaker Active! Verified Daily PnL (${daily_pnl:.2f}) <= Max Loss (${max_loss_usd:.2f})"
+            )
             return True
         return False
     except Exception as e:
@@ -479,23 +520,5 @@ def check_daily_circuit_breaker(max_loss_pct: float = 3.0, account_balance: floa
 
 
 def ensure_schema_updated():
-    """Ensures database tables have high-water/low-water mark and initial stop-loss tracking columns."""
+    """Ensures database tables, tracking columns, and partial unique index are up to date."""
     verify_base_schema()
-    conn = get_db_connection()
-    if not conn:
-        return
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                ALTER TABLE trade_setups
-                ADD COLUMN IF NOT EXISTS initial_stop_loss NUMERIC(18, 8),
-                ADD COLUMN IF NOT EXISTS highest_price NUMERIC(18, 8),
-                ADD COLUMN IF NOT EXISTS lowest_price NUMERIC(18, 8),
-                ADD COLUMN IF NOT EXISTS trailing_stop_price NUMERIC(18, 8);
-            """)
-            conn.commit()
-            logger.info("Schema verification: 'initial_stop_loss', 'highest_price', 'lowest_price', and 'trailing_stop_price' columns ready.")
-    except Exception as e:
-        logger.error(f"Error ensuring schema column updates: {e}")
-    finally:
-        release_db_connection(conn)

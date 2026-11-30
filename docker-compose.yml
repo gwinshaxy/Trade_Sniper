@@ -1,16 +1,16 @@
-version: '3.8'
-
 services:
   trading-engine:
     build: .
-    container_name: mexc_trading_engine
+    container_name: bybit_futures_engine
     restart: always
     env_file:
       - .env
+    ports:
+      - "10000:10000"
     volumes:
       - ./logs:/app/logs
     healthcheck:
-      test: ["CMD-SHELL", "python -c 'import psycopg2; print(1)' || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:10000/ || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

@@ -1,29 +1,46 @@
 import asyncio
 import logging
-from typing import Dict, Any, Callable, List, Optional
+import threading
+from typing import Dict, Any, Callable, List
 
 logger = logging.getLogger("event_bus")
 
 
+def _clean_symbol_key(symbol: str) -> str:
+    if not symbol:
+        return ""
+    base = symbol.split(":")[0].strip()
+    cleaned = base.replace("/", "").replace("_", "").replace("-", "").upper()
+    if cleaned.endswith("USDTUSDT"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
 class PositionStateGuard:
-    """In-Memory Atomic Lock Guard preventing duplicate trade execution for identical symbols."""
+    """Thread-safe & async-compatible atomic lock guard preventing duplicate trade execution per symbol."""
 
     def __init__(self):
         self._active_locks = set()
-        self._mutex = asyncio.Lock()
+        self._mutex = threading.Lock()
 
-    async def try_acquire_trade_lock(self, symbol: str) -> bool:
-        async with self._mutex:
-            clean_symbol = symbol.replace("/", "").replace("_", "").upper()
+    def try_acquire_trade_lock_sync(self, symbol: str) -> bool:
+        clean_symbol = _clean_symbol_key(symbol)
+        with self._mutex:
             if clean_symbol in self._active_locks:
                 return False
             self._active_locks.add(clean_symbol)
             return True
 
-    async def release_trade_lock(self, symbol: str):
-        async with self._mutex:
-            clean_symbol = symbol.replace("/", "").replace("_", "").upper()
+    def release_trade_lock_sync(self, symbol: str) -> None:
+        clean_symbol = _clean_symbol_key(symbol)
+        with self._mutex:
             self._active_locks.discard(clean_symbol)
+
+    async def try_acquire_trade_lock(self, symbol: str) -> bool:
+        return self.try_acquire_trade_lock_sync(symbol)
+
+    async def release_trade_lock(self, symbol: str) -> None:
+        self.release_trade_lock_sync(symbol)
 
 
 class CentralEventBus:
@@ -33,6 +50,7 @@ class CentralEventBus:
         self.queue: asyncio.Queue = asyncio.Queue()
         self.guard: PositionStateGuard = PositionStateGuard()
         self.active_local_sl_guards: Dict[str, Dict[str, Any]] = {}
+        self._sl_lock = threading.Lock()
         self._subscribers: Dict[str, List[Callable]] = {}
 
     def subscribe(self, event_type: str, callback: Callable):
@@ -59,21 +77,30 @@ class CentralEventBus:
         return await self.queue.get()
 
     def arm_local_sl_guard(self, symbol: str, direction: str, quantity: float, stop_loss: float):
-        clean_symbol = symbol.replace("/", "").replace("_", "").upper()
-        self.active_local_sl_guards[clean_symbol] = {
-            "direction": direction.upper(),
-            "quantity": quantity,
-            "stop_loss": stop_loss,
-        }
+        clean_symbol = _clean_symbol_key(symbol)
+        with self._sl_lock:
+            self.active_local_sl_guards[clean_symbol] = {
+                "direction": direction.upper(),
+                "quantity": quantity,
+                "stop_loss": stop_loss,
+            }
         logger.warning(
-            f"[{clean_symbol}] EMERGENCY LOCAL SL GUARD ARMED ({direction.upper()}) @ ${stop_loss:.5f} for {quantity} units."
+            f"[{clean_symbol}] EMERGENCY LOCAL SL GUARD ARMED ({direction.upper()}) "
+            f"@ ${stop_loss:.5f} for {quantity} units."
         )
 
     def disarm_local_sl_guard(self, symbol: str):
-        clean_symbol = symbol.replace("/", "").replace("_", "").upper()
-        if clean_symbol in self.active_local_sl_guards:
-            del self.active_local_sl_guards[clean_symbol]
-            logger.info(f"[{clean_symbol}] Local SL Guard disarmed.")
+        clean_symbol = _clean_symbol_key(symbol)
+        with self._sl_lock:
+            if clean_symbol in self.active_local_sl_guards:
+                del self.active_local_sl_guards[clean_symbol]
+                logger.info(f"[{clean_symbol}] Local SL Guard disarmed.")
+
+    def get_local_sl_guard(self, symbol: str):
+        clean_symbol = _clean_symbol_key(symbol)
+        with self._sl_lock:
+            guard = self.active_local_sl_guards.get(clean_symbol)
+            return dict(guard) if guard else None
 
 
 # Global Event Bus Singleton
