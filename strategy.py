@@ -23,7 +23,7 @@ except Exception:
 # GLOBAL TREND-BREAKOUT TIMEFRAME & UNIVERSAL PARAMETERS (4H VALIDATED)
 # ---------------------------------------------------------------------------
 EXECUTION_TIMEFRAME = str(_CFG.get("timeframe", "4h"))
-DONCHIAN_PERIOD = int(_CFG.get("donchian_period", 20))            # 48 bars on 4H = 8-day breakout channel
+DONCHIAN_PERIOD = int(_CFG.get("donchian_period", 48))            # 48 bars on 4H = 8-day breakout channel
 DONCHIAN_EXIT_PERIOD = int(_CFG.get("donchian_exit_period", 20))  # 20 bars on 4H = ~3.3-day structural stall exit
 EMA_TREND_PERIOD = int(_CFG.get("ema_trend_period", 200))         # 200-bar macro trend filter
 VOLUME_SMA_PERIOD = 20
@@ -40,7 +40,7 @@ MIN_DAILY_QUOTE_VOLUME = 20_000_000.0
 MAX_ATR_PCT_OF_PRICE = 0.06
 MAX_SL_TO_LIQ_RATIO = 0.70
 DEFAULT_LEVERAGE = float(_CFG.get("leverage", 5.0))
-LONG_ONLY_DEFAULT = bool(_CFG.get("long_only", True))
+LONG_ONLY_DEFAULT = bool(_CFG.get("long_only", False))
 BTC_ORACLE_ONLY_DEFAULT = bool(_CFG.get("btc_oracle_only", True))
 
 EXCLUDED_SYNTHETIC_PREFIXES = (
@@ -77,7 +77,7 @@ def get_symbol_overrides(symbol: str) -> dict:
         "long_only": LONG_ONLY_DEFAULT,
         "btc_oracle_only": BTC_ORACLE_ONLY_DEFAULT,
         "leverage": int(DEFAULT_LEVERAGE),
-        "risk_pct": float(_CFG.get("risk_pct", 2.0)),
+        "risk_pct": float(_CFG.get("risk_pct", 1.0)),
     }
 
 
@@ -311,7 +311,7 @@ def evaluate_breakout_signals(
     df: pd.DataFrame,
     symbol: str,
     account_balance: float = 100.0,
-    risk_pct: float = 2.0,
+    risk_pct: float = 1.0,
     use_ema_200_filter: bool = True,
     custom_atr_mult: Optional[float] = None,
     btc_regime: Optional[str] = None,

@@ -784,7 +784,7 @@ class BybitFuturesLiveExecutor:
         amount_usd: float = 25.0,
         leverage: int = 5,
         account_balance: float = 100.0,
-        risk_pct: float = 2.0,
+        risk_pct: float = 1.0,
     ) -> bool:
         clean_direction = direction.upper().strip()
         if clean_direction not in ["BUY", "LONG", "SELL", "SHORT"]:

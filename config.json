@@ -1,10 +1,10 @@
 {
   "account_balance": 100.0,
-  "risk_pct": 2.0,
+  "risk_pct": 1.0,
   "leverage": 5,
   "margin_mode": "isolated",
   "timeframe": "4h",
-  "donchian_period": 20,
+  "donchian_period": 48,
   "donchian_exit_period": 20,
   "ema_trend_period": 200,
   "adx_period": 14,
@@ -28,18 +28,15 @@
   "max_same_direction_positions": 5,
   "lookback_bars": 300,
   "watchlist": [
-    "ETH/USDT",
-    "SOL/USDT",
-    "XRP/USDT",
-    "ADA/USDT",
-    "AVAX/USDT",
-    "LINK/USDT",
-	"ENA/USDT",
-	"UNI/USDT",
-	"AAVE/USDT",
-	"BNB/USDT",
-	"CAKE/USDT",
-	"SUI/USDT",
-	"ARB/USDT"
+            "ETH/USDT",
+            "SOL/USDT",
+            "ADA/USDT",
+            "LINK/USDT",
+            "ENA/USDT",
+            "ZEC/USDT",
+            "UNI/USDT",
+            "CAKE/USDT",
+            "SUI/USDT",
+            "ARB/USDT"
   ]
 }

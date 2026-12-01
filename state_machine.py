@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 from common import (
     get_db_connection,
     release_db_connection,
+    persist_executed_trade_with_retry,
     send_telegram_notification,
     normalize_symbol,
     STRATEGY_CONFIG,
@@ -153,7 +154,7 @@ class StateMachineEngine:
             account_balance = safe_float(payload.get("account_balance"), 100.0)
             leverage = int(safe_float(payload.get("leverage"), 5))
 
-            default_risk = safe_float(STRATEGY_CONFIG.get("risk_pct"), 2.0) if isinstance(STRATEGY_CONFIG, dict) else 1.0
+            default_risk = safe_float(STRATEGY_CONFIG.get("risk_pct"), 1.0) if isinstance(STRATEGY_CONFIG, dict) else 1.0
             risk_pct_value = safe_float(payload.get("risk_pct"), default=default_risk)
 
             pos_info = await asyncio.to_thread(self.executor.get_futures_position, symbol)
@@ -194,16 +195,31 @@ class StateMachineEngine:
                 sl_attached = exec_result.get("stop_loss_attached", False)
                 entry_order_id = exec_result.get("order_id")
 
-                trade_id = await asyncio.to_thread(
-                    _persist_executed_trade,
-                    symbol,
-                    direction,
-                    fill_price,
-                    stop_loss,
-                    executed_qty,
-                    account_balance,
-                    risk_pct_value,
-                )
+                trade_id = None
+                try:
+                    trade_id = await asyncio.to_thread(
+                        persist_executed_trade_with_retry,
+                        symbol,
+                        direction,
+                        fill_price,
+                        stop_loss,
+                        executed_qty,
+                        account_balance,
+                        risk_pct_value,
+                    )
+                except Exception as persist_err:
+                    logger.critical(
+                        f"[{symbol}] CRITICAL POST-FILL DB PERSISTENCE FAILURE (Order ID: {entry_order_id}, "
+                        f"Qty: {executed_qty}, Entry: ${fill_price:.5f}): {persist_err}"
+                    )
+                    await asyncio.to_thread(
+                        send_telegram_notification,
+                        f"<b>🚨 POST-FILL DB SAVE FAILED</b>\n\n"
+                        f"<b>Pair:</b> <code>{symbol}</code> ({direction})\n"
+                        f"<b>Order ID:</b> <code>{entry_order_id}</code>\n"
+                        f"<b>Entry / Qty:</b> ${fill_price:.5f} / {executed_qty}\n"
+                        f"<b>Error:</b> <code>{persist_err}</code>"
+                    )
 
                 if trade_id is not None:
                     if entry_order_id:

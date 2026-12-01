@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import time
 import logging
 import psycopg2
 from psycopg2 import pool
@@ -117,6 +118,86 @@ def get_db_connection():
     except Exception as e:
         logger.error(f"Unable to acquire database connection: {e}")
         return None
+
+
+def persist_executed_trade_with_retry(
+    symbol: str,
+    direction: str,
+    fill_price: float,
+    stop_loss: float,
+    executed_qty: float,
+    account_balance: float,
+    risk_pct_value: float,
+    max_attempts: int = 3,
+    base_delay_sec: float = 0.5,
+):
+    """
+    Persists an already-filled exchange trade into trade_setups with retries.
+    Raises RuntimeError if connection acquisition or upsert fails after all attempts
+    so callers never silently drop a live position.
+    """
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        conn_db = get_db_connection()
+        if not conn_db:
+            last_err = RuntimeError(
+                f"[{symbol}] DB connection unavailable (pool returned None) on attempt {attempt}/{max_attempts}"
+            )
+            logger.error(str(last_err))
+        else:
+            try:
+                with conn_db.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO trade_setups
+                        (pair, direction, entry_price, stop_loss, initial_stop_loss, take_profit,
+                         highest_price, lowest_price, position_size, account_balance, risk_pct,
+                         status, trade_state, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, 0.0, %s, %s, %s, %s, %s, 'EXECUTED', 'OPEN', NOW())
+                        ON CONFLICT (pair) WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
+                        DO UPDATE SET
+                            direction = EXCLUDED.direction,
+                            entry_price = EXCLUDED.entry_price,
+                            stop_loss = COALESCE(NULLIF(EXCLUDED.stop_loss, 0.0), trade_setups.stop_loss),
+                            initial_stop_loss = COALESCE(NULLIF(EXCLUDED.initial_stop_loss, 0.0), trade_setups.initial_stop_loss),
+                            take_profit = 0.0,
+                            highest_price = EXCLUDED.highest_price,
+                            lowest_price = EXCLUDED.lowest_price,
+                            position_size = EXCLUDED.position_size,
+                            account_balance = EXCLUDED.account_balance,
+                            risk_pct = EXCLUDED.risk_pct,
+                            updated_at = NOW()
+                        RETURNING id;
+                        """,
+                        (
+                            symbol, direction, fill_price, stop_loss, stop_loss,
+                            fill_price, fill_price, executed_qty, account_balance, risk_pct_value
+                        ),
+                    )
+                    row = cur.fetchone()
+                    conn_db.commit()
+                    if row and row[0] is not None:
+                        return int(row[0])
+                    last_err = RuntimeError(
+                        f"[{symbol}] Upsert returned no trade_id on attempt {attempt}/{max_attempts}"
+                    )
+                    logger.error(str(last_err))
+            except Exception as db_err:
+                try:
+                    conn_db.rollback()
+                except Exception:
+                    pass
+                last_err = RuntimeError(
+                    f"[{symbol}] DB upsert failed on attempt {attempt}/{max_attempts}: {db_err}"
+                )
+                logger.error(str(last_err), exc_info=True)
+            finally:
+                release_db_connection(conn_db)
+
+        if attempt < max_attempts:
+            time.sleep(base_delay_sec * attempt)
+
+    raise last_err or RuntimeError(f"[{symbol}] Failed to persist executed trade after {max_attempts} attempts")
 
 
 def release_db_connection(conn):
