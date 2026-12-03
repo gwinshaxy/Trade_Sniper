@@ -17,6 +17,7 @@ load_dotenv()
 
 from config import BYBIT_API_KEY, BYBIT_SECRET_KEY, BYBIT_TESTNET, STRATEGY_CONFIG
 from common import (
+    init_db_pool,
     get_db_connection,
     release_db_connection,
     calculate_pnl,
@@ -440,7 +441,16 @@ async def reconciler_background_task(exec_engine):
 
 async def main():
     logger.info("Starting Bybit Futures Event-Driven Engine (4H Donchian Breakout + Structural/Chandelier Trail)...")
+    init_db_pool()
     ensure_schema_updated()
+
+    logger.info("[Startup Reconciliation] Syncing DB state with live Bybit positions before strategy loop...")
+    try:
+        initial_reconciled = await asyncio.to_thread(reconcile_open_trades, executor)
+        logger.info(f"[Startup Reconciliation] Complete: {initial_reconciled} record(s) healed/adopted.")
+    except Exception as startup_rec_err:
+        logger.error(f"[Startup Reconciliation] Warning during boot sync: {startup_rec_err}")
+
     from ws_engine import UnifiedWebSocketEngine
     initial_watchlist = load_vetted_watchlist()
     ws_engine = UnifiedWebSocketEngine(
