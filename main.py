@@ -90,6 +90,8 @@ MAX_SAME_DIRECTION_POSITIONS = int(
     os.getenv("MAX_SAME_DIRECTION_POSITIONS", str(STRATEGY_CONFIG.get("max_same_direction_positions", 3)))
 )
 
+last_evaluated_bar_ts: Dict[str, Any] = {}
+
 executor = LiveExecutionEngine()
 state_machine = StateMachineEngine(executor)
 
@@ -351,6 +353,12 @@ async def strategy_evaluation_loop():
                     continue
 
                 closed_candle_df = df_klines.iloc[:-1]
+                latest_closed_ts = closed_candle_df["timestamp"].iloc[-1]
+
+                if last_evaluated_bar_ts.get(norm_sym) == latest_closed_ts:
+                    continue
+
+                last_evaluated_bar_ts[norm_sym] = latest_closed_ts
                 cfg = load_symbol_config(symbol)
                 signal = evaluate_signals(
                     df=closed_candle_df,
