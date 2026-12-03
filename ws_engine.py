@@ -8,8 +8,10 @@ import hmac
 import hashlib
 from typing import List, Dict
 
+import ccxt
 import websockets
 
+from config import BYBIT_API_KEY, BYBIT_SECRET_KEY, BYBIT_TESTNET
 from event_bus import event_bus
 from common import (
     get_db_connection,
@@ -20,6 +22,37 @@ from common import (
 )
 
 logger = logging.getLogger("ws_engine")
+
+_ws_verify_client = None
+
+
+def _get_live_remaining_contracts(symbol: str) -> float:
+    """Verifies on Bybit V5 REST whether any contracts remain open before closing DB state."""
+    global _ws_verify_client
+    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
+    if is_paper_mode or not BYBIT_API_KEY or not BYBIT_SECRET_KEY:
+        return 0.0
+
+    try:
+        if _ws_verify_client is None:
+            _ws_verify_client = ccxt.bybit({
+                "apiKey": BYBIT_API_KEY,
+                "secret": BYBIT_SECRET_KEY,
+                "enableRateLimit": True,
+                "options": {"defaultType": "linear", "recvWindow": 20000},
+            })
+            _ws_verify_client.set_sandbox_mode(bool(BYBIT_TESTNET))
+
+        resp = _ws_verify_client.private_get_v5_position_list({
+            "category": "linear",
+            "symbol": normalize_symbol(symbol),
+        })
+        entries = resp.get("result", {}).get("list", []) or []
+        total_size = sum(float(p.get("size") or 0.0) for p in entries)
+        return total_size
+    except Exception as e:
+        logger.warning(f"[Private WS] Could not verify live contracts for {symbol}: {e}")
+        return -1.0
 
 
 def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, closed_size: float, exec_fee: float) -> None:
@@ -43,8 +76,27 @@ def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, c
 
             trade_id, direction, entry_price, position_size, account_balance = row
             pos_qty = float(position_size or 0.0)
-            # Only auto-finalize when the close fill covers the full tracked position (prevent partial-fill wipeout)
-            if pos_qty > 0 and closed_size < (pos_qty * 0.95):
+
+            # Confirm live remaining position on Bybit so partial closes never orphan active positions
+            remaining = _get_live_remaining_contracts(symbol)
+            if remaining > 0.001:
+                cur.execute(
+                    """
+                    UPDATE trade_setups
+                    SET position_size = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s;
+                    """,
+                    (remaining, trade_id),
+                )
+                conn.commit()
+                logger.info(
+                    f"[Private WS] Partial close on {symbol} for #{trade_id}: "
+                    f"{remaining} contracts still open on Bybit; updated DB position_size."
+                )
+                return
+
+            if remaining < 0 and pos_qty > 0 and closed_size < (pos_qty * 0.95):
                 logger.info(
                     f"[Private WS] Partial close ({closed_size}/{pos_qty}) on {symbol} for #{trade_id}; "
                     f"deferring full closure to reconciler."
@@ -181,7 +233,6 @@ class UnifiedWebSocketEngine:
             logger.error(f"Error processing execution websocket message: {e}")
 
     async def start_private_listener(self):
-        # Standard verified TLS context (prevents MITM interception of API credentials)
         ssl_context = ssl.create_default_context()
         retry_delay = 5
 

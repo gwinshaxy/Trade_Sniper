@@ -43,7 +43,7 @@ MAX_SL_TO_LIQ_RATIO = 0.70
 
 def safe_float(val: Any, default: float = 0.0) -> float:
     try:
-        if val is None:
+        if val is None or val == "":
             return default
         return float(val)
     except (ValueError, TypeError):
@@ -509,7 +509,6 @@ class BybitFuturesLiveExecutor:
                     response = None
 
                 if isinstance(response, dict) and response.get("retCode") in (0, 34040):
-                    # retCode 34040 = "not modified" (identical SL already set on Bybit)
                     if formatted_sl <= 0 or self._verify_sl(ccxt_symbol, formatted_sl, stop_loss):
                         logger.info(f"[{symbol}] Confirmed SL (${stop_loss}) / TP (${take_profit}) on Bybit.")
                         return True
@@ -627,6 +626,11 @@ class BybitFuturesLiveExecutor:
         return await asyncio.to_thread(self.get_futures_position, symbol)
 
     def get_futures_position(self, symbol: str) -> Dict[str, Any]:
+        """
+        Queries Bybit V5 /v5/position/list directly using normalized symbol ('SOLUSDT')
+        so unified symbol suffix differences ('SOL/USDT' vs 'SOL/USDT:USDT') never cause
+        false zero-contract reads.
+        """
         is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
         if is_paper_mode:
             norm_key = normalize_symbol(symbol)
@@ -649,45 +653,38 @@ class BybitFuturesLiveExecutor:
                 "leverage": 1.0, "unrealized_pnl": 0.0, "error": False,
             }
 
-        exchange_symbol = self.resolve_symbol(symbol)
-        clean_target = normalize_symbol(symbol)
+        raw_symbol = normalize_symbol(symbol)
         try:
-            pos = self.exchange.fetch_position(exchange_symbol)
-            if pos:
-                pos_symbol = normalize_symbol(str(pos.get("symbol", "")))
-                contracts = safe_float(pos.get("contracts", 0.0))
+            resp = self.exchange.private_get_v5_position_list({
+                "category": "linear",
+                "symbol": raw_symbol,
+            })
+            entries = resp.get("result", {}).get("list", []) or []
+            for p in entries:
+                contracts = safe_float(p.get("size"), 0.0)
+                if contracts > 0:
+                    side_raw = str(p.get("side", "")).upper()
+                    side = "LONG" if side_raw == "BUY" else ("SHORT" if side_raw == "SELL" else side_raw)
+                    return {
+                        "symbol": symbol,
+                        "side": side,
+                        "contracts": contracts,
+                        "entry_price": safe_float(p.get("avgPrice"), 0.0),
+                        "stop_loss": safe_float(p.get("stopLoss"), 0.0),
+                        "take_profit": safe_float(p.get("takeProfit"), 0.0),
+                        "leverage": safe_float(p.get("leverage"), 1.0),
+                        "unrealized_pnl": safe_float(p.get("unrealisedPnl"), 0.0),
+                        "position_idx": int(safe_float(p.get("positionIdx"), 0)),
+                        "error": False,
+                    }
 
-                if clean_target in pos_symbol or pos_symbol in clean_target:
-                    if contracts > 0:
-                        info = pos.get("info", {}) or {}
-                        sl_raw = pos.get("stopLoss")
-                        tp_raw = pos.get("takeProfit")
-                        sl = safe_float(sl_raw) if sl_raw not in (None, "") else safe_float(info.get("stopLoss", 0))
-                        tp = safe_float(tp_raw) if tp_raw not in (None, "") else safe_float(info.get("takeProfit", 0))
-
-                        raw_lev = pos.get("leverage")
-                        if raw_lev in (None, "", 0, 0.0):
-                            raw_lev = info.get("leverage", 1.0)
-                        lev_val = safe_float(raw_lev, 1.0)
-
-                        return {
-                            "symbol": symbol,
-                            "side": str(pos.get("side", "")).upper(),
-                            "contracts": contracts,
-                            "entry_price": safe_float(pos.get("entryPrice", 0.0)),
-                            "stop_loss": sl,
-                            "take_profit": tp,
-                            "leverage": lev_val,
-                            "unrealized_pnl": safe_float(pos.get("unrealizedPnl", 0.0)),
-                            "error": False,
-                        }
             return {
                 "symbol": symbol, "side": "NONE", "contracts": 0.0,
                 "entry_price": 0.0, "stop_loss": 0.0, "take_profit": 0.0,
                 "leverage": 1.0, "unrealized_pnl": 0.0, "error": False,
             }
         except Exception as e:
-            logger.error(f"Failed to fetch futures position for {exchange_symbol}: {e}")
+            logger.error(f"Failed to fetch futures position for {raw_symbol}: {e}")
             return {
                 "symbol": symbol, "side": "NONE", "contracts": 0.0,
                 "entry_price": 0.0, "stop_loss": 0.0, "take_profit": 0.0,
@@ -861,7 +858,6 @@ class BybitFuturesLiveExecutor:
         if not is_valid_entry:
             return {"status": "FAILED", "error": dev_reason}
 
-        # Never allow naked leveraged orders or invalid SL placement
         is_sl_safe, sl_liq_reason = self.validate_sl_vs_liquidation_distance(
             symbol=symbol,
             is_long=is_long,
@@ -1111,7 +1107,6 @@ class BybitFuturesLiveExecutor:
             fill_price = avg_price if avg_price > 0 else ref_price
             executed_qty = filled
 
-            # Verify leverage & native SL attachment post-fill; arm local emergency SL if exchange SL fails
             sl_confirmed = False
             try:
                 time.sleep(1.0)

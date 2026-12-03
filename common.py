@@ -120,6 +120,28 @@ def get_db_connection():
         return None
 
 
+def normalize_symbol(symbol: str) -> str:
+    if not symbol:
+        return ""
+    base = symbol.split(":")[0].strip()
+    cleaned = base.replace("/", "").replace("_", "").replace("-", "").strip().upper()
+    if cleaned.endswith("USDTUSDT"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def to_standard_pair(symbol: str) -> str:
+    """Converts any symbol variant ('SOL/USDT:USDT', 'SOLUSDT', 'sol/usdt') into 'SOL/USDT'."""
+    norm = normalize_symbol(symbol)
+    if not norm:
+        return symbol
+    if norm.endswith("USDT") and len(norm) > 4:
+        return f"{norm[:-4]}/USDT"
+    if norm.endswith("USDC") and len(norm) > 4:
+        return f"{norm[:-4]}/USDC"
+    return norm
+
+
 def persist_executed_trade_with_retry(
     symbol: str,
     direction: str,
@@ -133,10 +155,14 @@ def persist_executed_trade_with_retry(
 ):
     """
     Persists an already-filled exchange trade into trade_setups with retries.
-    Raises RuntimeError if connection acquisition or upsert fails after all attempts
-    so callers never silently drop a live position.
+    Uses explicit row-locked lookup by normalized pair so it never fails due to
+    pair format variations ('SOL/USDT' vs 'SOL/USDT:USDT') or index constraints.
     """
     last_err = None
+    norm_sym = normalize_symbol(symbol)
+    std_pair = to_standard_pair(symbol)
+    dir_clean = str(direction or "").upper().strip()
+
     for attempt in range(1, max_attempts + 1):
         conn_db = get_db_connection()
         if not conn_db:
@@ -149,31 +175,61 @@ def persist_executed_trade_with_retry(
                 with conn_db.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO trade_setups
-                        (pair, direction, entry_price, stop_loss, initial_stop_loss, take_profit,
-                         highest_price, lowest_price, position_size, account_balance, risk_pct,
-                         status, trade_state, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, 0.0, %s, %s, %s, %s, %s, 'EXECUTED', 'OPEN', NOW())
-                        ON CONFLICT (pair) WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
-                        DO UPDATE SET
-                            direction = EXCLUDED.direction,
-                            entry_price = EXCLUDED.entry_price,
-                            stop_loss = COALESCE(NULLIF(EXCLUDED.stop_loss, 0.0), trade_setups.stop_loss),
-                            initial_stop_loss = COALESCE(NULLIF(EXCLUDED.initial_stop_loss, 0.0), trade_setups.initial_stop_loss),
-                            take_profit = 0.0,
-                            highest_price = EXCLUDED.highest_price,
-                            lowest_price = EXCLUDED.lowest_price,
-                            position_size = EXCLUDED.position_size,
-                            account_balance = EXCLUDED.account_balance,
-                            risk_pct = EXCLUDED.risk_pct,
-                            updated_at = NOW()
-                        RETURNING id;
+                        SELECT id, stop_loss, initial_stop_loss
+                        FROM trade_setups
+                        WHERE UPPER(REPLACE(REPLACE(REPLACE(pair, '/', ''), ':', ''), '_', '')) = %s
+                          AND trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        FOR UPDATE;
                         """,
-                        (
-                            symbol, direction, fill_price, stop_loss, stop_loss,
-                            fill_price, fill_price, executed_qty, account_balance, risk_pct_value
-                        ),
+                        (norm_sym,),
                     )
+                    existing = cur.fetchone()
+
+                    if existing:
+                        trade_id = int(existing[0])
+                        cur.execute(
+                            """
+                            UPDATE trade_setups
+                            SET pair = %s,
+                                direction = %s,
+                                entry_price = %s,
+                                stop_loss = COALESCE(NULLIF(%s, 0.0), stop_loss),
+                                initial_stop_loss = COALESCE(NULLIF(%s, 0.0), initial_stop_loss),
+                                take_profit = 0.0,
+                                highest_price = %s,
+                                lowest_price = %s,
+                                position_size = %s,
+                                account_balance = %s,
+                                risk_pct = %s,
+                                status = 'EXECUTED',
+                                updated_at = NOW()
+                            WHERE id = %s
+                            RETURNING id;
+                            """,
+                            (
+                                std_pair, dir_clean, fill_price, stop_loss, stop_loss,
+                                fill_price, fill_price, executed_qty, account_balance,
+                                risk_pct_value, trade_id,
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO trade_setups
+                            (pair, direction, entry_price, stop_loss, initial_stop_loss, take_profit,
+                             highest_price, lowest_price, position_size, account_balance, risk_pct,
+                             status, trade_state, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, 0.0, %s, %s, %s, %s, %s, 'EXECUTED', 'OPEN', NOW())
+                            RETURNING id;
+                            """,
+                            (
+                                std_pair, dir_clean, fill_price, stop_loss, stop_loss,
+                                fill_price, fill_price, executed_qty, account_balance, risk_pct_value,
+                            ),
+                        )
+
                     row = cur.fetchone()
                     conn_db.commit()
                     if row and row[0] is not None:
@@ -259,16 +315,6 @@ def finalize_trade_in_db(
         logger.error(f"Failed to finalize trade record #{trade_id} in database: {e}")
     finally:
         release_db_connection(conn)
-
-
-def normalize_symbol(symbol: str) -> str:
-    if not symbol:
-        return ""
-    base = symbol.split(":")[0].strip()
-    cleaned = base.replace("/", "").replace("_", "").replace("-", "").strip().upper()
-    if cleaned.endswith("USDTUSDT"):
-        cleaned = cleaned[:-4]
-    return cleaned
 
 
 def check_asset_cooldown(symbol: str) -> bool:
@@ -357,7 +403,7 @@ def clear_all_asset_cooldowns():
 
 
 def verify_base_schema():
-    """Ensures trade_setups and strategy_parameters exist with partial unique index for active pairs."""
+    """Ensures trade_setups and strategy_parameters exist with normalized deduplication and unique index."""
     conn = get_db_connection()
     if not conn:
         logger.error("Database connection unavailable for schema check.")
@@ -422,7 +468,7 @@ def verify_base_schema():
             WHERE initial_stop_loss IS NULL AND stop_loss IS NOT NULL;
         """)
 
-        # Deduplicate any legacy active rows for the same pair before creating the partial unique index
+        # Deduplicate active rows by normalized symbol before creating the partial unique index
         cursor.execute("""
             UPDATE trade_setups t
             SET trade_state = 'CLOSED',
@@ -435,15 +481,14 @@ def verify_base_schema():
                   SELECT MAX(id)
                   FROM trade_setups
                   WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
-                  GROUP BY pair
+                  GROUP BY UPPER(REPLACE(REPLACE(REPLACE(pair, '/', ''), ':', ''), '_', ''))
               );
         """)
 
-        # Partial unique index required by INSERT ... ON CONFLICT (pair) WHERE trade_state IN (...)
         cursor.execute("DROP INDEX IF EXISTS uq_trade_setups_active_pair;")
         cursor.execute("""
             CREATE UNIQUE INDEX uq_trade_setups_active_pair
-            ON trade_setups (pair)
+            ON trade_setups (UPPER(REPLACE(REPLACE(REPLACE(pair, '/', ''), ':', ''), '_', '')))
             WHERE trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL');
         """)
 
@@ -503,7 +548,6 @@ def calculate_pnl(
         if total_fees is not None and abs(total_fees) > 0:
             net_fees = abs(float(total_fees))
         else:
-            # Estimate round-trip Bybit taker fees (0.055% open + 0.055% close)
             net_fees = (entry_price + current_price) * quantity * 0.00055
         pnl_usd = gross_pnl - net_fees
 

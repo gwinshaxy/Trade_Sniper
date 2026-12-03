@@ -8,18 +8,22 @@ from common import (
     get_db_connection,
     release_db_connection,
     finalize_trade_in_db,
+    persist_executed_trade_with_retry,
     calculate_pnl,
     send_telegram_notification,
     normalize_symbol,
+    to_standard_pair,
+    STRATEGY_CONFIG,
     logger,
 )
 from config import BYBIT_TESTNET
 from live_executor import BybitFuturesLiveExecutor, safe_float, format_ccxt_futures_symbol
 from event_bus import event_bus
+from strategy import fetch_klines, calculate_atr, EXECUTION_TIMEFRAME, ATR_SL_MULTIPLIER
 
 DUST_THRESHOLD = 0.001
 RETRY_THRESHOLD = 3
-GRACE_PERIOD_SECONDS = 120.0
+GRACE_PERIOD_SECONDS = 30.0
 GHOST_MIN_SUSTAINED_ZERO_SECONDS = 300
 
 reconciler_lock = threading.Lock()
@@ -150,33 +154,32 @@ def check_unprocessed_execution_close(
 
 def fetch_all_live_exchange_positions(executor: BybitFuturesLiveExecutor) -> Dict[str, dict]:
     """
-    Fetches all active non-zero positions directly from Bybit.
-    Note: Does NOT discard open positions based on updatedTime age, so long-held trend positions
-    remain protected by SL alignment and orphan detection.
+    Fetches all active non-zero USDT linear positions directly from Bybit V5 /v5/position/list.
     """
     is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true" or BYBIT_TESTNET
     if is_paper_mode:
         return {}
 
-    active_positions = {}
+    active_positions: Dict[str, dict] = {}
     try:
-        positions = executor.exchange.fetch_positions()
-        for p in positions:
-            contracts = safe_float(p.get("contracts", 0))
+        resp = executor.exchange.private_get_v5_position_list({
+            "category": "linear",
+            "settleCoin": "USDT",
+            "limit": 200,
+        })
+        entries = resp.get("result", {}).get("list", []) or []
+        for p in entries:
+            contracts = safe_float(p.get("size"), 0.0)
             if contracts <= DUST_THRESHOLD:
                 continue
 
-            info = p.get("info", {}) or {}
-            raw_symbol = p.get("symbol", "")
+            raw_symbol = str(p.get("symbol", "")).strip()
             ccxt_symbol = format_ccxt_futures_symbol(raw_symbol)
-            side = str(p.get("side", "")).lower()
-            if not side or side == "none":
-                side = "long" if safe_float(p.get("side", 0)) > 0 else "short"
+            side_raw = str(p.get("side", "")).upper()
+            side = "LONG" if side_raw == "BUY" else ("SHORT" if side_raw == "SELL" else side_raw)
 
-            sl_raw = p.get("stopLoss")
-            tp_raw = p.get("takeProfit")
-            sl_val = safe_float(sl_raw) if sl_raw not in (None, "") else safe_float(info.get("stopLoss", 0))
-            tp_val = safe_float(tp_raw) if tp_raw not in (None, "") else safe_float(info.get("takeProfit", 0))
+            sl_val = safe_float(p.get("stopLoss"), 0.0)
+            tp_val = safe_float(p.get("takeProfit"), 0.0)
 
             active_positions[ccxt_symbol] = {
                 "symbol": ccxt_symbol,
@@ -184,18 +187,108 @@ def fetch_all_live_exchange_positions(executor: BybitFuturesLiveExecutor) -> Dic
                 "normalized_symbol": normalize_pair(raw_symbol),
                 "side": side,
                 "contracts": contracts,
-                "entry_price": safe_float(p.get("entryPrice", 0)),
+                "entry_price": safe_float(p.get("avgPrice"), 0.0),
                 "stop_loss": sl_val,
                 "take_profit": tp_val,
-                "unrealized_pnl": safe_float(p.get("unrealizedPnl", 0)),
-                "leverage": safe_float(p.get("leverage", 1)),
-                "position_idx": int(info.get("positionIdx", 0) or 0),
+                "unrealized_pnl": safe_float(p.get("unrealisedPnl"), 0.0),
+                "leverage": safe_float(p.get("leverage"), 1.0),
+                "position_idx": int(safe_float(p.get("positionIdx"), 0)),
             }
     except Exception as e:
         logger.error(f"[Reconciler] Error fetching bulk positions: {e}. Preserving DB state.")
         return {}
 
     return active_positions
+
+
+def _compute_fallback_atr_stop(std_pair: str, side: str, entry_price: float) -> float:
+    """Computes a 2.5x 4H ATR stop-loss if an adopted orphan position lacks an exchange SL."""
+    try:
+        df = fetch_klines(std_pair, interval=EXECUTION_TIMEFRAME, limit=60)
+        if df is not None and not df.empty and len(df) >= 20:
+            atr_series = calculate_atr(df.iloc[:-1], period=14)
+            atr_val = float(atr_series.iloc[-1]) if len(atr_series) > 0 else 0.0
+            if atr_val > 0:
+                if side == "LONG":
+                    return round(entry_price - (atr_val * ATR_SL_MULTIPLIER), 6)
+                else:
+                    return round(entry_price + (atr_val * ATR_SL_MULTIPLIER), 6)
+    except Exception as e:
+        logger.warning(f"[{std_pair}] Fallback ATR stop calculation failed: {e}")
+
+    # Conservative 4% structural fallback if klines unavailable
+    return round(entry_price * (0.96 if side == "LONG" else 1.04), 6)
+
+
+def _adopt_orphan_exchange_position(
+    executor: BybitFuturesLiveExecutor,
+    pos: Dict[str, Any],
+) -> Optional[int]:
+    """
+    Adopts an untracked live Bybit position into trade_setups so DynamicTradeManager
+    immediately begins tracking extremes, Donchian-20 structural exits, and Chandelier trailing stops.
+    """
+    raw_symbol = pos.get("raw_symbol") or pos.get("symbol", "")
+    std_pair = to_standard_pair(raw_symbol)
+    side = str(pos.get("side", "")).upper()
+    direction = "BUY" if side == "LONG" else "SELL"
+    entry_price = safe_float(pos.get("entry_price"), 0.0)
+    contracts = safe_float(pos.get("contracts"), 0.0)
+    live_sl = safe_float(pos.get("stop_loss"), 0.0)
+    pos_idx = int(pos.get("position_idx", 0) or 0)
+
+    if entry_price <= 0 or contracts <= DUST_THRESHOLD:
+        return None
+
+    stop_loss = live_sl
+    sl_attached_on_exchange = live_sl > 0
+
+    if stop_loss <= 0:
+        stop_loss = _compute_fallback_atr_stop(std_pair, side, entry_price)
+        logger.warning(
+            f"[{std_pair}] Adopted position had NO exchange SL. Attaching fallback SL @ ${stop_loss:.5f}..."
+        )
+        sl_attached_on_exchange = executor.set_position_trading_stop(
+            symbol=std_pair,
+            stop_loss=stop_loss,
+            take_profit=None,
+            position_idx=pos_idx,
+            direction=direction,
+        )
+
+    equity = executor.fetch_total_usdt_equity()
+    if equity <= 1.0:
+        equity = float(os.getenv("ACCOUNT_BALANCE", str(STRATEGY_CONFIG.get("account_balance", 100.0))))
+    risk_pct = float(os.getenv("ACCOUNT_RISK_PCT", str(STRATEGY_CONFIG.get("risk_pct", 1.0))))
+
+    try:
+        trade_id = persist_executed_trade_with_retry(
+            symbol=std_pair,
+            direction=direction,
+            fill_price=entry_price,
+            stop_loss=stop_loss,
+            executed_qty=contracts,
+            account_balance=equity,
+            risk_pct_value=risk_pct,
+        )
+        logger.info(
+            f"[AUTO-ADOPTED] Untracked Bybit position {std_pair} ({side} {contracts} @ ${entry_price:.5f}) "
+            f"adopted as Trade #{trade_id} with SL=${stop_loss:.5f}."
+        )
+        send_telegram_notification(
+            f"<b>🔄 ORPHAN POSITION AUTO-ADOPTED</b>\n\n"
+            f"<b>Trade ID:</b> <code>#{trade_id}</code>\n"
+            f"<b>Pair:</b> <code>{std_pair}</code> ({side})\n"
+            f"<b>Size:</b> <code>{contracts}</code>\n"
+            f"<b>Entry Price:</b> <code>${entry_price:.5f}</code>\n"
+            f"<b>Active SL:</b> <code>${stop_loss:.5f}</code> "
+            f"({'✅ Exchange Synced' if sl_attached_on_exchange else '⚠️ Check Exchange SL'})\n"
+            f"<b>Status:</b> Now actively tracked by Dynamic Trade Manager"
+        )
+        return trade_id
+    except Exception as adopt_err:
+        logger.error(f"[{std_pair}] Failed to auto-adopt orphan position into DB: {adopt_err}", exc_info=True)
+        return None
 
 
 class PositionReconciler:
@@ -271,12 +364,7 @@ class PositionReconciler:
                 if is_paper_mode:
                     continue
 
-                pos_info = self.executor.get_futures_position(ccxt_symbol)
-                if not pos_info.get("error") and safe_float(pos_info.get("contracts", 0)) < DUST_THRESHOLD:
-                    pos_info_fallback = self.executor.get_futures_position(pair)
-                    if safe_float(pos_info_fallback.get("contracts", 0)) > DUST_THRESHOLD:
-                        pos_info = pos_info_fallback
-
+                pos_info = self.executor.get_futures_position(pair)
                 if not pos_info or pos_info.get("error", True) or "contracts" not in pos_info:
                     logger.warning(f"[{pair}] Connectivity glitch during check. Skipping trade #{trade_id}.")
                     continue
@@ -458,7 +546,7 @@ class PositionReconciler:
             except Exception as trade_err:
                 logger.error(f"Error during trade #{trade_id} reconciliation: {trade_err}", exc_info=True)
 
-        # Orphan position check across ALL active exchange positions
+        # Auto-adopt any untracked active Bybit positions into trade_setups immediately
         for ccxt_sym, pos in live_exchange_positions.items():
             if is_symbol_under_grace_period(ccxt_sym):
                 continue
@@ -469,15 +557,12 @@ class PositionReconciler:
             if not db_has_symbol and pos.get("contracts", 0.0) > DUST_THRESHOLD:
                 logger.warning(
                     f"ORPHAN POSITION DETECTED: {pos['raw_symbol']} has {pos['contracts']} "
-                    f"contracts active on Bybit with 0 active setups in DB!"
+                    f"contracts active on Bybit with 0 active setups in DB! Auto-adopting..."
                 )
-                send_telegram_notification(
-                    f"<b>🚨 UNTRACKED/ORPHAN POSITION DETECTED</b>\n\n"
-                    f"<b>Symbol:</b> <code>{pos['raw_symbol']}</code>\n"
-                    f"<b>Side:</b> <code>{pos['side'].upper()}</code>\n"
-                    f"<b>Size:</b> <code>{pos['contracts']}</code>\n"
-                    f"<b>Entry Price:</b> <code>${pos['entry_price']:.5f}</code>"
-                )
+                adopted_id = _adopt_orphan_exchange_position(self.executor, pos)
+                if adopted_id is not None:
+                    reconciled_count += 1
+                    db_trades.append({"id": adopted_id, "pair": to_standard_pair(pos["raw_symbol"])})
 
         logger.info(f"[Reconciler] Cycle finished. Reconciled count: {reconciled_count}")
         return reconciled_count
