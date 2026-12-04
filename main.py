@@ -193,7 +193,6 @@ async def dynamic_trade_management_loop():
                     continue
 
                 df_ind = precompute_indicators(df_active)
-                # Use closed candle for structural channel + live high/low excursion
                 latest_candle = df_ind.iloc[-1].to_dict()
                 live_pos = await executor.get_futures_position_async(pair)
 
@@ -341,6 +340,9 @@ async def strategy_evaluation_loop():
             allocated_margin_per_trade = active_equity / max(MAX_CONCURRENT_POSITIONS, 1)
 
             for symbol in watchlist:
+                if portfolio_state["total"] >= MAX_CONCURRENT_POSITIONS:
+                    break
+
                 norm_sym = normalize_symbol(symbol)
                 if norm_sym in portfolio_state["pairs"]:
                     continue
@@ -409,6 +411,13 @@ async def strategy_evaluation_loop():
                         "leverage": cfg.get("leverage", 5),
                         "risk_pct": float(cfg.get("risk_pct", ACCOUNT_RISK_PCT)),
                     })
+
+                    portfolio_state["pairs"].add(norm_sym)
+                    portfolio_state["total"] += 1
+                    if is_long_sig:
+                        portfolio_state["longs"] += 1
+                    else:
+                        portfolio_state["shorts"] += 1
         except Exception as e:
             logger.error(f"Error in strategy loop: {e}")
         await asyncio.sleep(POLL_INTERVAL_SECONDS)

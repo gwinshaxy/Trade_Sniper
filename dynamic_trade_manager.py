@@ -57,14 +57,12 @@ class DynamicTradeManager:
             if not trade or not latest_candle:
                 return {"action": "HOLD"}
 
-            from config import BYBIT_TESTNET
             is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
 
             # Detect if exchange already closed the position via native SL/TP
             if (
                 live_pos_info is not None
                 and not is_paper_mode
-                and not BYBIT_TESTNET
                 and not live_pos_info.get("error", False)
                 and self._safe_float(live_pos_info.get("contracts"), 0.0) <= 0.001
             ):

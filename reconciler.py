@@ -16,7 +16,6 @@ from common import (
     STRATEGY_CONFIG,
     logger,
 )
-from config import BYBIT_TESTNET
 from live_executor import BybitFuturesLiveExecutor, safe_float, format_ccxt_futures_symbol
 from event_bus import event_bus
 from strategy import fetch_klines, calculate_atr, EXECUTION_TIMEFRAME, ATR_SL_MULTIPLIER
@@ -49,19 +48,20 @@ def _trade_created_ms(trade: Dict[str, Any]) -> Optional[int]:
 
 
 def mark_symbol_recently_opened(ccxt_symbol: str) -> None:
-    formatted = format_ccxt_futures_symbol(ccxt_symbol)
-    with reconciler_lock:
-        RECENTLY_OPENED_CACHE[formatted] = time.time()
+    norm_key = normalize_symbol(ccxt_symbol)
+    if norm_key:
+        with reconciler_lock:
+            RECENTLY_OPENED_CACHE[norm_key] = time.time()
 
 
 def is_symbol_under_grace_period(ccxt_symbol: str) -> bool:
-    formatted = format_ccxt_futures_symbol(ccxt_symbol)
+    norm_key = normalize_symbol(ccxt_symbol)
     with reconciler_lock:
-        if formatted in RECENTLY_OPENED_CACHE:
-            elapsed = time.time() - RECENTLY_OPENED_CACHE[formatted]
+        if norm_key in RECENTLY_OPENED_CACHE:
+            elapsed = time.time() - RECENTLY_OPENED_CACHE[norm_key]
             if elapsed < GRACE_PERIOD_SECONDS:
                 return True
-            del RECENTLY_OPENED_CACHE[formatted]
+            del RECENTLY_OPENED_CACHE[norm_key]
     return False
 
 
@@ -72,7 +72,7 @@ def mark_trade_entry_order(trade_id: int, entry_order_id: str) -> None:
 
 
 def check_active_or_pending_orders(executor: BybitFuturesLiveExecutor, ccxt_symbol: str) -> bool:
-    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true" or BYBIT_TESTNET
+    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
     if is_paper_mode:
         return False
 
@@ -107,7 +107,7 @@ def check_entry_order_never_filled(
     trade_id: int,
     ccxt_symbol: str,
 ) -> Optional[str]:
-    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true" or BYBIT_TESTNET
+    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
     if is_paper_mode:
         return None
 
@@ -156,7 +156,7 @@ def fetch_all_live_exchange_positions(executor: BybitFuturesLiveExecutor) -> Dic
     """
     Fetches all active non-zero USDT linear positions directly from Bybit V5 /v5/position/list.
     """
-    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true" or BYBIT_TESTNET
+    is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
     if is_paper_mode:
         return {}
 
@@ -174,7 +174,7 @@ def fetch_all_live_exchange_positions(executor: BybitFuturesLiveExecutor) -> Dic
                 continue
 
             raw_symbol = str(p.get("symbol", "")).strip()
-            ccxt_symbol = format_ccxt_futures_symbol(raw_symbol)
+            ccxt_symbol = format_ccxt_futures_symbol(raw_symbol, executor.exchange)
             side_raw = str(p.get("side", "")).upper()
             side = "LONG" if side_raw == "BUY" else ("SHORT" if side_raw == "SELL" else side_raw)
 
@@ -216,7 +216,6 @@ def _compute_fallback_atr_stop(std_pair: str, side: str, entry_price: float) -> 
     except Exception as e:
         logger.warning(f"[{std_pair}] Fallback ATR stop calculation failed: {e}")
 
-    # Conservative 4% structural fallback if klines unavailable
     return round(entry_price * (0.96 if side == "LONG" else 1.04), 6)
 
 
@@ -328,6 +327,10 @@ class PositionReconciler:
         global consecutive_zero_counts, first_zero_at
         logger.info("Running Database <-> Bybit Futures Position Reconciliation & Auto-Healing...")
 
+        is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
+        if is_paper_mode:
+            return 0
+
         db_trades = self.fetch_open_db_trades()
         live_exchange_positions = fetch_all_live_exchange_positions(self.executor)
 
@@ -356,14 +359,10 @@ class PositionReconciler:
             db_tp = safe_float(trade.get("take_profit"))
             since_ms = _trade_created_ms(trade)
 
-            ccxt_symbol = format_ccxt_futures_symbol(pair)
+            ccxt_symbol = format_ccxt_futures_symbol(pair, self.executor.exchange)
             normalized_db_pair = normalize_pair(pair)
 
             try:
-                is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true" or BYBIT_TESTNET
-                if is_paper_mode:
-                    continue
-
                 pos_info = self.executor.get_futures_position(pair)
                 if not pos_info or pos_info.get("error", True) or "contracts" not in pos_info:
                     logger.warning(f"[{pair}] Connectivity glitch during check. Skipping trade #{trade_id}.")
@@ -418,17 +417,21 @@ class PositionReconciler:
                             fee_usd=real_fee_pre,
                         )
                         event_bus.guard.release_trade_lock_sync(pair)
+                        event_bus.disarm_local_sl_guard(pair)
                         reconciled_count += 1
                         with reconciler_lock:
                             consecutive_zero_counts.pop(trade_id, None)
                             first_zero_at.pop(trade_id, None)
                             ENTRY_ORDER_CACHE.pop(trade_id, None)
+                        emoji = "🟢" if pnl_usd_pre > 0 else ("🔴" if pnl_usd_pre < 0 else "⚪")
                         send_telegram_notification(
-                            f"<b>✅ TRADE FINALIZED VIA CLOSED-PNL</b>\n\n"
+                            f"<b>{emoji} POSITION CLOSED ({outcome_pre})</b>\n\n"
                             f"<b>Trade ID:</b> <code>#{trade_id}</code>\n"
-                            f"<b>Pair:</b> <code>{pair}</code>\n"
+                            f"<b>Pair:</b> <code>{pair}</code> ({direction})\n"
+                            f"<b>Entry:</b> <code>${entry_price:.5f}</code>\n"
                             f"<b>Exit:</b> <code>${real_exit_pre:.5f}</code>\n"
-                            f"<b>Net PnL:</b> <code>${pnl_usd_pre:.2f}</code>"
+                            f"<b>Net PnL:</b> <code>${pnl_usd_pre:+.2f} ({pnl_pct_pre:+.2f}%)</code>\n"
+                            f"<b>Fees:</b> <code>${real_fee_pre:.4f}</code>"
                         )
                         continue
 
@@ -482,6 +485,7 @@ class PositionReconciler:
                         fee_usd=real_fee,
                     )
                     event_bus.guard.release_trade_lock_sync(pair)
+                    event_bus.disarm_local_sl_guard(pair)
                     reconciled_count += 1
 
                     with reconciler_lock:
@@ -494,7 +498,7 @@ class PositionReconciler:
                         f"<b>Trade ID:</b> <code>#{trade_id}</code>\n"
                         f"<b>Pair:</b> <code>{pair}</code>\n"
                         f"<b>Action:</b> <code>AUTO_CLOSED ({outcome})</code>\n"
-                        f"<b>Net PnL:</b> <code>${pnl_usd:.2f}</code>"
+                        f"<b>Net PnL:</b> <code>${pnl_usd:+.2f}</code>"
                     )
 
                 else:

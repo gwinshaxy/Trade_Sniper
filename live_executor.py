@@ -390,6 +390,22 @@ class BybitFuturesLiveExecutor:
             logger.warning(f"[{symbol}] execution/list lookup failed: {e}")
             return []
 
+    def _recompute_fill_from_trades(self, ccxt_symbol: str, order_id: Optional[str]) -> Tuple[float, float]:
+        """Queries recent user executions matching order_id so IOC fills are never missed."""
+        if not order_id:
+            return 0.0, 0.0
+        try:
+            trades = self.exchange.fetch_my_trades(ccxt_symbol, limit=15)
+            recent = [t for t in trades if str(t.get("order")) == str(order_id)]
+            if recent:
+                total_cost = sum(safe_float(t.get("price"), 0.0) * safe_float(t.get("amount"), 0.0) for t in recent)
+                total_qty = sum(safe_float(t.get("amount"), 0.0) for t in recent)
+                avg_price = (total_cost / total_qty) if total_qty > 0 else 0.0
+                return total_qty, avg_price
+        except Exception as e:
+            logger.debug(f"[{ccxt_symbol}] fetch_my_trades lookup warning for order {order_id}: {e}")
+        return 0.0, 0.0
+
     def _verify_sl(
         self,
         ccxt_symbol: str,
@@ -749,28 +765,6 @@ class BybitFuturesLiveExecutor:
     def get_available_usdt_balance(self) -> float:
         return self.fetch_available_usdt_balance()
 
-    async def poll_market_and_positions(self, symbols: list):
-        logger.info(f"Starting Asynchronous REST Polling loop (Interval: {POLL_INTERVAL_SECONDS}s)...")
-        while True:
-            try:
-                if not symbols:
-                    await asyncio.sleep(POLL_INTERVAL_SECONDS)
-                    continue
-
-                prices = await self.fetch_tickers_batch_async(symbols)
-                for symbol in symbols:
-                    current_price = prices.get(symbol, 0.0)
-                    logger.debug(f"[{symbol}] Polled Async Market Price: ${current_price:.5f}")
-                    position = await self.get_futures_position_async(symbol)
-                    if position["contracts"] > MIN_DUST_THRESHOLD:
-                        logger.info(
-                            f"[{symbol}] Active Position Detected: {position['contracts']} contracts {position['side']}"
-                        )
-            except Exception as e:
-                logger.error(f"Error in async market polling loop: {e}")
-
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
-
     def execute_live_order(
         self,
         pair: str,
@@ -1018,32 +1012,44 @@ class BybitFuturesLiveExecutor:
 
             order_id = order.get("id")
             final_order = order
-            deadline = time.time() + 20.0
-            while time.time() < deadline:
+            filled = safe_float(order.get("filled"), 0.0)
+            avg_price = safe_float(order.get("average") or order.get("price"), 0.0)
+
+            deadline = time.time() + (12.0 if params.get("timeInForce") == "IOC" else 20.0)
+            while time.time() < deadline and filled <= 0:
                 status = str(final_order.get("status", "")).lower()
-                if status in ("closed", "canceled", "rejected", "expired"):
+                if status in ("closed", "canceled", "rejected", "expired") and filled > 0:
                     break
-                time.sleep(1.5)
+                time.sleep(1.0)
                 try:
                     final_order = self.exchange.fetch_order(order_id, ccxt_symbol)
-                except Exception:
-                    break
+                    filled = safe_float(final_order.get("filled"), 0.0)
+                    avg_price = safe_float(final_order.get("average") or final_order.get("price"), 0.0)
+                    status = str(final_order.get("status", "")).lower()
+                    if status in ("closed", "canceled", "rejected", "expired"):
+                        break
+                except ccxt.OrderNotFound:
+                    # Bybit V5 removes filled IOC orders from /v5/order/realtime immediately;
+                    # check executions & live position instead of aborting early.
+                    t_qty, t_avg = self._recompute_fill_from_trades(ccxt_symbol, order_id)
+                    if t_qty > MIN_DUST_THRESHOLD:
+                        filled = t_qty
+                        avg_price = t_avg
+                        break
+                    pos_probe = self.get_futures_position(ccxt_symbol)
+                    if not pos_probe.get("error") and pos_probe["contracts"] > MIN_DUST_THRESHOLD:
+                        filled = pos_probe["contracts"]
+                        avg_price = pos_probe["entry_price"]
+                        break
+                except Exception as poll_err:
+                    logger.debug(f"[{symbol}] fetch_order poll warning: {poll_err}")
 
             status = str(final_order.get("status", "")).lower()
-            filled = safe_float(final_order.get("filled"), 0.0)
-            avg_price = safe_float(final_order.get("average") or final_order.get("price"), 0.0)
-
-            if status == "canceled" and 0 < filled < formatted_qty:
-                try:
-                    trades = self.exchange.fetch_my_trades(ccxt_symbol, limit=10)
-                    recent = [t for t in trades if str(t.get("order")) == str(order_id)]
-                    if recent:
-                        total_cost = sum(float(t.get("price", 0)) * float(t.get("amount", 0)) for t in recent)
-                        total_qty = sum(float(t.get("amount", 0)) for t in recent)
-                        avg_price = total_cost / total_qty if total_qty > 0 else avg_price
-                        filled = total_qty
-                except Exception as trade_err:
-                    logger.warning(f"[{symbol}] Trade recomputation failed: {trade_err}")
+            if filled <= 0 or (status == "canceled" and filled < formatted_qty):
+                t_qty, t_avg = self._recompute_fill_from_trades(ccxt_symbol, order_id)
+                if t_qty > filled:
+                    filled = t_qty
+                    avg_price = t_avg if t_avg > 0 else avg_price
 
             if filled <= 0 and USE_MAKER_ORDERS:
                 try:
@@ -1084,18 +1090,25 @@ class BybitFuturesLiveExecutor:
                 avg_price = safe_float(fallback_order.get("average") or fallback_order.get("price"), 0.0)
                 if filled <= 0 and order_id:
                     time.sleep(1.5)
-                    refreshed = self.exchange.fetch_order(order_id, ccxt_symbol)
-                    final_order = refreshed
-                    filled = safe_float(refreshed.get("filled"), 0.0)
-                    avg_price = safe_float(refreshed.get("average") or refreshed.get("price"), 0.0)
+                    t_qty, t_avg = self._recompute_fill_from_trades(ccxt_symbol, order_id)
+                    if t_qty > MIN_DUST_THRESHOLD:
+                        filled = t_qty
+                        avg_price = t_avg
 
+            # Multi-attempt live position probe so Bybit V5 propagation lag never hides a fill
             if filled <= 0:
-                time.sleep(1.0)
-                final_pos_check = self.get_futures_position(ccxt_symbol)
-                if not final_pos_check.get("error") and final_pos_check["contracts"] > MIN_DUST_THRESHOLD:
-                    filled = final_pos_check["contracts"]
-                    avg_price = final_pos_check["entry_price"]
-                    status = "closed"
+                for delay_sec in (0.8, 1.5, 2.5, 3.5):
+                    time.sleep(delay_sec)
+                    t_qty, t_avg = self._recompute_fill_from_trades(ccxt_symbol, order_id)
+                    if t_qty > MIN_DUST_THRESHOLD:
+                        filled = t_qty
+                        avg_price = t_avg
+                        break
+                    final_pos_check = self.get_futures_position(ccxt_symbol)
+                    if not final_pos_check.get("error") and final_pos_check["contracts"] > MIN_DUST_THRESHOLD:
+                        filled = final_pos_check["contracts"]
+                        avg_price = final_pos_check["entry_price"]
+                        break
 
             if filled <= 0:
                 try:
@@ -1109,7 +1122,7 @@ class BybitFuturesLiveExecutor:
 
             sl_confirmed = False
             try:
-                time.sleep(1.0)
+                time.sleep(0.8)
                 verify_pos = self.get_futures_position(ccxt_symbol)
                 if verify_pos.get("contracts", 0) > MIN_DUST_THRESHOLD:
                     actual_lev = safe_float(verify_pos.get("leverage", 0), 0.0)

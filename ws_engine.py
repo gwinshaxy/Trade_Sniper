@@ -6,7 +6,7 @@ import ssl
 import time
 import hmac
 import hashlib
-from typing import List, Dict
+from typing import List, Dict, Optional, Tuple
 
 import ccxt
 import websockets
@@ -18,7 +18,9 @@ from common import (
     release_db_connection,
     finalize_trade_in_db,
     calculate_pnl,
+    send_telegram_notification,
     normalize_symbol,
+    to_standard_pair,
 )
 
 logger = logging.getLogger("ws_engine")
@@ -26,37 +28,80 @@ logger = logging.getLogger("ws_engine")
 _ws_verify_client = None
 
 
-def _get_live_remaining_contracts(symbol: str) -> float:
-    """Verifies on Bybit V5 REST whether any contracts remain open before closing DB state."""
+def _get_ws_rest_client() -> Optional[ccxt.bybit]:
     global _ws_verify_client
     is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
     if is_paper_mode or not BYBIT_API_KEY or not BYBIT_SECRET_KEY:
+        return None
+    if _ws_verify_client is None:
+        _ws_verify_client = ccxt.bybit({
+            "apiKey": BYBIT_API_KEY,
+            "secret": BYBIT_SECRET_KEY,
+            "enableRateLimit": True,
+            "options": {"defaultType": "linear", "recvWindow": 20000},
+        })
+        _ws_verify_client.set_sandbox_mode(bool(BYBIT_TESTNET))
+    return _ws_verify_client
+
+
+def _get_live_remaining_contracts(symbol: str) -> float:
+    """Verifies on Bybit V5 REST whether any contracts remain open before closing DB state."""
+    client = _get_ws_rest_client()
+    if client is None:
         return 0.0
 
     try:
-        if _ws_verify_client is None:
-            _ws_verify_client = ccxt.bybit({
-                "apiKey": BYBIT_API_KEY,
-                "secret": BYBIT_SECRET_KEY,
-                "enableRateLimit": True,
-                "options": {"defaultType": "linear", "recvWindow": 20000},
-            })
-            _ws_verify_client.set_sandbox_mode(bool(BYBIT_TESTNET))
-
-        resp = _ws_verify_client.private_get_v5_position_list({
+        resp = client.private_get_v5_position_list({
             "category": "linear",
             "symbol": normalize_symbol(symbol),
         })
         entries = resp.get("result", {}).get("list", []) or []
-        total_size = sum(float(p.get("size") or 0.0) for p in entries)
-        return total_size
+        return sum(float(p.get("size") or 0.0) for p in entries)
     except Exception as e:
         logger.warning(f"[Private WS] Could not verify live contracts for {symbol}: {e}")
         return -1.0
 
 
-def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, closed_size: float, exec_fee: float) -> None:
-    """Thread-safe DB finalization helper for full position closes reported on the private stream."""
+def _fetch_ws_verified_closed_pnl(symbol: str, since_ms: Optional[int]) -> Tuple[Optional[float], float, float]:
+    """Queries Bybit V5 /v5/position/closed-pnl for exact aggregated exit price, net PnL, and fees."""
+    client = _get_ws_rest_client()
+    if client is None:
+        return None, 0.0, 0.0
+
+    try:
+        params: Dict[str, object] = {
+            "category": "linear",
+            "symbol": normalize_symbol(symbol),
+            "limit": 10,
+        }
+        if since_ms is not None and since_ms > 0:
+            params["startTime"] = max(int(since_ms) - 5000, 0)
+
+        resp = client.private_get_v5_position_closed_pnl(params)
+        records = resp.get("result", {}).get("list", []) or []
+        for rec in records:
+            rec_time = int(rec.get("updatedTime") or rec.get("createdTime") or 0)
+            if since_ms is not None and since_ms > 0 and rec_time > 0 and rec_time < (since_ms - 5000):
+                continue
+            raw_pnl = rec.get("closedPnl")
+            real_pnl = float(raw_pnl) if raw_pnl not in (None, "") else None
+            real_fee = abs(float(rec.get("openFee") or 0.0)) + abs(float(rec.get("closeFee") or 0.0))
+            avg_exit = float(rec.get("avgExitPrice") or 0.0)
+            return real_pnl, real_fee, avg_exit
+    except Exception as e:
+        logger.warning(f"[Private WS] closed-pnl lookup warning for {symbol}: {e}")
+    return None, 0.0, 0.0
+
+
+def _sync_finalize_ws_close(
+    symbol: str,
+    exec_price: float,
+    closed_pnl: float,
+    closed_size: float,
+    exec_fee: float,
+    stop_order_type: str = "",
+) -> None:
+    """Thread-safe DB finalization + Telegram closure notification for private stream closes."""
     conn = get_db_connection()
     if not conn:
         return
@@ -64,7 +109,7 @@ def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, c
         norm_sym = normalize_symbol(symbol)
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT id, direction, entry_price, position_size, account_balance 
+                SELECT id, pair, direction, entry_price, position_size, account_balance, created_at
                 FROM trade_setups 
                 WHERE UPPER(REPLACE(REPLACE(REPLACE(pair, '/', ''), ':', ''), '_', '')) = %s 
                   AND trade_state IN ('OPEN', 'EXECUTED', 'BE_LOCKED', 'TRAILING', 'STRUCTURAL_TRAIL')
@@ -74,8 +119,9 @@ def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, c
             if not row:
                 return
 
-            trade_id, direction, entry_price, position_size, account_balance = row
+            trade_id, db_pair, direction, entry_price, position_size, account_balance, created_at = row
             pos_qty = float(position_size or 0.0)
+            since_ms = int(created_at.timestamp() * 1000) if hasattr(created_at, "timestamp") else None
 
             # Confirm live remaining position on Bybit so partial closes never orphan active positions
             remaining = _get_live_remaining_contracts(symbol)
@@ -103,30 +149,60 @@ def _sync_finalize_ws_close(symbol: str, exec_price: float, closed_pnl: float, c
                 )
                 return
 
+            # Allow Bybit 1.5s to index /v5/position/closed-pnl so multi-fill closes get aggregated PnL
+            time.sleep(1.5)
+            verified_pnl, verified_fee, verified_exit = _fetch_ws_verified_closed_pnl(symbol, since_ms)
+
+            final_exit_price = verified_exit if verified_exit > 0 else exec_price
+            final_fee = verified_fee if verified_fee > 0 else abs(exec_fee)
+            exchange_pnl = (
+                verified_pnl
+                if verified_pnl is not None
+                else (closed_pnl if closed_pnl != 0.0 else None)
+            )
+
+            entry_f = float(entry_price or 0.0)
             acct_bal = float(account_balance or 100.0)
-            exchange_pnl = closed_pnl if closed_pnl != 0.0 else None
             pnl_usd, pnl_pct, outcome = calculate_pnl(
                 direction=direction,
-                entry_price=float(entry_price or 0.0),
-                current_price=exec_price,
+                entry_price=entry_f,
+                current_price=final_exit_price,
                 quantity=pos_qty,
                 account_balance=acct_bal,
-                total_fees=abs(exec_fee),
+                total_fees=final_fee,
                 exchange_closed_pnl=exchange_pnl,
             )
 
             finalize_trade_in_db(
                 trade_id=trade_id,
-                exit_price=exec_price,
+                exit_price=final_exit_price,
                 pnl_usd=pnl_usd,
                 pnl_pct=pnl_pct,
                 outcome=outcome,
-                fee_usd=abs(exec_fee),
+                fee_usd=final_fee,
             )
             event_bus.guard.release_trade_lock_sync(symbol)
-            logger.info(f"[Private WS Execution] Trade #{trade_id} ({symbol}) finalized via execution stream.")
+            event_bus.disarm_local_sl_guard(symbol)
+
+            std_pair = db_pair or to_standard_pair(symbol)
+            trigger_label = stop_order_type if stop_order_type else "EXCHANGE_EXIT"
+            emoji = "🟢" if pnl_usd > 0 else ("🔴" if pnl_usd < 0 else "⚪")
+            send_telegram_notification(
+                f"<b>{emoji} POSITION CLOSED ({outcome})</b>\n\n"
+                f"<b>Trade ID:</b> <code>#{trade_id}</code>\n"
+                f"<b>Pair:</b> <code>{std_pair}</code> ({str(direction).upper()})\n"
+                f"<b>Trigger:</b> <code>{trigger_label}</code>\n"
+                f"<b>Entry Price:</b> <code>${entry_f:.5f}</code>\n"
+                f"<b>Exit Price:</b> <code>${final_exit_price:.5f}</code>\n"
+                f"<b>Net PnL:</b> <code>${pnl_usd:+.2f} ({pnl_pct:+.2f}%)</code>\n"
+                f"<b>Fees:</b> <code>${final_fee:.4f}</code>"
+            )
+            logger.info(
+                f"[Private WS Execution] Trade #{trade_id} ({std_pair}) finalized & notified "
+                f"(Exit: ${final_exit_price:.5f}, PnL: ${pnl_usd:+.2f}, Outcome: {outcome})."
+            )
     except Exception as db_err:
-        logger.error(f"Error handling private WS execution data for DB sync: {db_err}")
+        logger.error(f"Error handling private WS execution data for DB sync: {db_err}", exc_info=True)
     finally:
         release_db_connection(conn)
 
@@ -218,10 +294,17 @@ class UnifiedWebSocketEngine:
             closed_pnl = float(execution_data.get("closedPnl", 0) or 0)
             closed_size = float(execution_data.get("closedSize", 0) or 0)
             exec_fee = float(execution_data.get("execFee", 0) or 0)
+            stop_order_type = str(execution_data.get("stopOrderType", "") or "").strip()
 
             if exec_type == "Trade" and closed_size > 0 and exec_price > 0:
                 await asyncio.to_thread(
-                    _sync_finalize_ws_close, symbol, exec_price, closed_pnl, closed_size, exec_fee
+                    _sync_finalize_ws_close,
+                    symbol,
+                    exec_price,
+                    closed_pnl,
+                    closed_size,
+                    exec_fee,
+                    stop_order_type,
                 )
 
             await event_bus.publish("EXECUTION_EVENT", {
