@@ -10,6 +10,8 @@ os.environ["no_proxy"] = os.environ["NO_PROXY"]
 import asyncio
 import logging
 import json
+import time
+import pandas as pd
 from typing import Dict, Any, List, Optional
 from dotenv import load_dotenv
 
@@ -90,8 +92,10 @@ MAX_CONCURRENT_POSITIONS = int(
 MAX_SAME_DIRECTION_POSITIONS = int(
     os.getenv("MAX_SAME_DIRECTION_POSITIONS", str(STRATEGY_CONFIG.get("max_same_direction_positions", 3)))
 )
+SYMBOL_FETCH_STAGGER_SEC = float(os.getenv("SYMBOL_FETCH_STAGGER_SEC", "0.35"))
 
 last_evaluated_bar_ts: Dict[str, Any] = {}
+_btc_regime_cache: Dict[str, Any] = {"bar_ts": None, "regime": None}
 
 executor = LiveExecutionEngine()
 state_machine = StateMachineEngine(executor)
@@ -104,6 +108,19 @@ trade_manager = DynamicTradeManager(
     enabled=enable_dyn_manager,
     executor=executor,
 )
+
+
+def _expected_latest_closed_bar_ts(timeframe: str = TIMEFRAME) -> pd.Timestamp:
+    """Computes the open timestamp of the most recently completed candle (with a 5s exchange buffer)."""
+    tf_map = {
+        "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+        "1h": 3600, "2h": 7200, "4h": 14400, "6h": 21600, "12h": 43200, "1d": 86400,
+    }
+    sec = tf_map.get(str(timeframe).lower().strip(), 14400)
+    now_buffered = int(time.time()) - 5
+    current_open_sec = (now_buffered // sec) * sec
+    last_closed_open_sec = current_open_sec - sec
+    return pd.Timestamp(last_closed_open_sec, unit="s")
 
 
 def _fetch_active_trades_sync() -> List[Dict[str, Any]]:
@@ -304,6 +321,18 @@ async def strategy_evaluation_loop():
     while True:
         try:
             watchlist = load_vetted_watchlist()
+            expected_closed_ts = _expected_latest_closed_bar_ts(TIMEFRAME)
+
+            # Skip REST kline polling completely if every watchlist symbol was already evaluated for the latest closed bar
+            pending_symbols = [
+                sym for sym in watchlist
+                if last_evaluated_bar_ts.get(normalize_symbol(sym)) is None
+                or last_evaluated_bar_ts[normalize_symbol(sym)] < expected_closed_ts
+            ]
+            if not pending_symbols:
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                continue
+
             is_paper_mode = os.getenv("ENABLE_PAPER_TRADING", "false").lower() == "true"
 
             total_equity = await asyncio.to_thread(executor.fetch_total_usdt_equity)
@@ -329,17 +358,23 @@ async def strategy_evaluation_loop():
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            # Fetch BTC 4H macro regime once per evaluation cycle
-            btc_klines = await asyncio.to_thread(fetch_klines, "BTC/USDT", TIMEFRAME, 250)
-            btc_regime: Optional[str] = (
-                compute_macro_regime(btc_klines.iloc[:-1])
-                if (btc_klines is not None and len(btc_klines) > 210)
-                else None
-            )
+            # Fetch BTC 4H macro regime once per closed bar (cached across 60s polls)
+            if _btc_regime_cache["bar_ts"] is not None and _btc_regime_cache["bar_ts"] >= expected_closed_ts:
+                btc_regime: Optional[str] = _btc_regime_cache["regime"]
+            else:
+                btc_klines = await asyncio.to_thread(fetch_klines, "BTC/USDT", TIMEFRAME, 250)
+                if btc_klines is not None and len(btc_klines) > 210:
+                    btc_closed_df = btc_klines.iloc[:-1]
+                    btc_regime = compute_macro_regime(btc_closed_df)
+                    _btc_regime_cache["bar_ts"] = btc_closed_df["timestamp"].iloc[-1]
+                    _btc_regime_cache["regime"] = btc_regime
+                else:
+                    btc_regime = _btc_regime_cache["regime"]
+                await asyncio.sleep(SYMBOL_FETCH_STAGGER_SEC)
 
             allocated_margin_per_trade = active_equity / max(MAX_CONCURRENT_POSITIONS, 1)
 
-            for symbol in watchlist:
+            for symbol in pending_symbols:
                 if portfolio_state["total"] >= MAX_CONCURRENT_POSITIONS:
                     break
 
@@ -352,6 +387,8 @@ async def strategy_evaluation_loop():
                     continue
 
                 df_klines = await asyncio.to_thread(fetch_klines, symbol, TIMEFRAME, 300)
+                await asyncio.sleep(SYMBOL_FETCH_STAGGER_SEC)
+
                 if df_klines is None or df_klines.empty or len(df_klines) < 215:
                     continue
 

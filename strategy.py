@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import threading
-from typing import Dict, Any, Optional, List
+import time
+from typing import Dict, Any, Optional, List, Tuple
 
 import ccxt
 import numpy as np
@@ -52,6 +53,20 @@ EXCLUDED_SYNTHETIC_PREFIXES = (
 _public_exchange_lock = threading.Lock()
 _public_exchange: Optional[ccxt.bybit] = None
 
+# Thread-safe kline cache & Bybit 10006 rate-limit circuit breaker
+_kline_cache_lock = threading.Lock()
+_KLINE_CACHE: Dict[Tuple[str, str, int], Tuple[float, int, pd.DataFrame]] = {}
+_RATE_LIMIT_UNTIL: float = 0.0
+KLINE_CACHE_TTL_SECONDS = int(os.getenv("KLINE_CACHE_TTL_SECONDS", "240"))
+
+
+def _interval_seconds(interval: str) -> int:
+    mapping = {
+        "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
+        "1h": 3600, "2h": 7200, "4h": 14400, "6h": 21600, "12h": 43200, "1d": 86400,
+    }
+    return mapping.get(str(interval).lower().strip(), 14400)
+
 
 def _get_public_bybit() -> ccxt.bybit:
     global _public_exchange
@@ -59,6 +74,7 @@ def _get_public_bybit() -> ccxt.bybit:
         if _public_exchange is None:
             _public_exchange = ccxt.bybit({
                 "enableRateLimit": True,
+                "rateLimit": 250,
                 "options": {"defaultType": "linear", "fetchMarkets": {"types": ["linear"]}},
             })
         return _public_exchange
@@ -106,19 +122,59 @@ def _to_bybit_linear_symbol(symbol: str) -> str:
 
 
 def fetch_klines(symbol: str, interval: str = EXECUTION_TIMEFRAME, limit: int = 300) -> pd.DataFrame:
-    """Fetches OHLCV klines from Bybit Linear Futures using a shared public client."""
+    """
+    Fetches OHLCV klines from Bybit Linear Futures with bar-boundary-aware TTL caching
+    and automatic cooldown on Bybit retCode 10006 rate-limit responses.
+    """
+    global _RATE_LIMIT_UNTIL
+    clean_symbol = _to_bybit_linear_symbol(symbol)
+    bar_sec = _interval_seconds(interval)
+    now = time.time()
+    current_bar_bucket = int((now - 5) // bar_sec)
+    cache_key = (clean_symbol, interval, limit)
+
+    with _kline_cache_lock:
+        cached = _KLINE_CACHE.get(cache_key)
+        if cached is not None:
+            cached_at, cached_bucket, cached_df = cached
+            if cached_bucket == current_bar_bucket and (now - cached_at) < KLINE_CACHE_TTL_SECONDS:
+                return cached_df.copy()
+
+        if now < _RATE_LIMIT_UNTIL:
+            if cached is not None:
+                return cached[2].copy()
+            logger.warning(
+                f"[{symbol}] Skipping kline REST call during active Bybit 10006 cooldown "
+                f"({int(_RATE_LIMIT_UNTIL - now)}s remaining)."
+            )
+            return pd.DataFrame()
+
     try:
-        clean_symbol = _to_bybit_linear_symbol(symbol)
         exchange = _get_public_bybit()
         ohlcv = exchange.fetch_ohlcv(clean_symbol, timeframe=interval, limit=limit)
         if not ohlcv:
-            return pd.DataFrame()
+            return cached[2].copy() if cached is not None else pd.DataFrame()
 
         df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
         df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-        return df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+        df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+
+        with _kline_cache_lock:
+            _KLINE_CACHE[cache_key] = (time.time(), current_bar_bucket, df)
+
+        return df.copy()
     except Exception as e:
-        logger.error(f"[{symbol}] Failed to fetch {interval} klines: {e}")
+        err_str = str(e)
+        if "10006" in err_str or "Too many visits" in err_str or "Rate Limit" in err_str:
+            with _kline_cache_lock:
+                _RATE_LIMIT_UNTIL = time.time() + 60.0
+            logger.error(
+                f"[{symbol}] Bybit 10006 rate limit hit — pausing kline REST fetches for 60s: {e}"
+            )
+            if cached is not None:
+                return cached[2].copy()
+        else:
+            logger.error(f"[{symbol}] Failed to fetch {interval} klines: {e}")
         return pd.DataFrame()
 
 
@@ -224,7 +280,7 @@ def calculate_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     close = df["close"].astype(float)
 
     up_move = high.diff()
-    down_move = -low.diff()  # prev_low - current_low
+    down_move = -low.diff()
 
     plus_dm = pd.Series(
         np.where((up_move > down_move) & (up_move > 0), up_move, 0.0),
@@ -267,21 +323,17 @@ def precompute_indicators(
     df["atr"] = calculate_atr(df, period=ATR_PERIOD)
     df["atr_sma20"] = df["atr"].rolling(20).mean()
 
-    # Shift by 1 bar so current close is compared strictly against PRIOR range (zero lookahead)
     df["donchian_high"] = df["high"].astype(float).rolling(donchian_period).max().shift(1)
     df["donchian_low"] = df["low"].astype(float).rolling(donchian_period).min().shift(1)
 
-    # Opposite structural channel to cut stalled breakouts early (-0.3R to -0.5R instead of -1.0R)
     df["donchian_exit_low"] = df["low"].astype(float).rolling(donchian_exit_period).min().shift(1)
     df["donchian_exit_high"] = df["high"].astype(float).rolling(donchian_exit_period).max().shift(1)
 
-    # Allow established trend momentum OR fresh expansion emerging from a low-ADX volatility squeeze
     df["regime_valid"] = (df["adx"] >= MIN_ADX_THRESHOLD) | (
         (df["adx"] >= ADX_SQUEEZE_FLOOR) & df["adx_rising"]
     )
     df["vol_breakout"] = df["volume"].astype(float) >= df["vol_sma20"]
 
-    # Anti-climax filter: avoid buying blow-off exhaustion wicks (> 2.2x ATR bar range)
     bar_range = df["high"].astype(float) - df["low"].astype(float)
     df["not_overextended"] = (df["atr"] <= 0) | (bar_range <= (df["atr"] * MAX_BREAKOUT_BAR_ATR_MULT))
 
